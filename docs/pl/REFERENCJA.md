@@ -647,7 +647,7 @@ Usage: snapsend.sh [options] DATASETS [REMOTE]
 | Flaga | Znaczenie |
 |---|---|
 | `-m <KOMUNIKAT>` | Prefiks nazwy nowej migawki. Pominięcie jest dozwolone, ale ostrzegane, patrz niżej |
-| `-e` | Użyj istniejącej najnowszej migawki zamiast tworzyć nową. Wskazany dataset bez migawek kończy przebieg błędem. Przy `-R` element bez migawek jest pomijany; gdy w całym poddrzewie nie ma żadnej migawki, przebieg zapisuje w logu „nothing to copy” i kończy się rc 0, a gdy migawki są, ale żadnej nie da się przejąć (inna rodzina, wszystkie wykluczone przez `-E`), przebieg kończy się błędem. Rodziny zarezerwowane przez Proxmoxa (`__replicate_`, `vzdump`, `__migration__`) nigdy nie są przyjmowane za najnowszą/bazę pod `-e`, z `-E` i bez; `-m` nazywające jedną z nich (`-e -m __replicate_`) wyłącza to dla tej rodziny. Dataset mający tylko migawki zarezerwowane odmawia („Every source snapshot on '<dataset>' matches an -E exclusion”), a pod `-R` jest pomijany jako rusztowanie |
+| `-e` | Użyj istniejącej najnowszej migawki zamiast tworzyć nową. Wskazany dataset bez migawek kończy przebieg błędem. Przy `-R` element bez migawek jest pomijany; gdy w całym poddrzewie nie ma żadnej migawki, przebieg zapisuje w logu „nothing to copy” i kończy się rc 0, a gdy migawki są, ale żadnej nie da się przejąć (inna rodzina, wszystkie wykluczone przez `-E`), przebieg kończy się błędem. Rodziny zarezerwowane przez Proxmoxa (`__replicate_`, `vzdump`, `__migration__`) nigdy nie są przyjmowane za najnowszą/bazę pod `-e`, z `-E` i bez; `-m` nazywające jedną z nich (`-e -m __replicate_`) wyłącza to dla tej rodziny. Dataset mający tylko migawki zarezerwowane odmawia („Every source snapshot on '<dataset>' matches an -E exclusion”), a pod `-R` jest pomijany jako rusztowanie. Element, który ma inne migawki, ale wszystkie wykluczone przez `-E`, też jest pomijany, lecz koniec przebiegu go wymienia (`NOT COPIED: <dataset> -- ...`, rc zostaje 0), a `zfs-job.sh` wpisuje WARNING „datasets not copied” do raportu dziennego; daj mu migawkę kopiowanej rodziny albo wyklucz go przez `-X` |
 | `-E <PREFIKS>` | Z `-e`: nigdy nie przyjmuj za najnowszą/bazę migawki, której nazwa zaczyna się od PREFIKS, nawet gdy jest nowsza (wygrywa najnowsza niewykluczona). Powtarzalne. Do biernego podbierania migawek obcego systemu. Przy strumieniu niosącym potomków (`-r`, pierwsza kopia przy `-H`) wykluczone migawki są szukane w całym poddrzewie; gdy pierwszego strumienia nie da się zacząć bez wykluczonej migawki, nic nie jest wysyłane, a log mówi dlaczego. Wewnątrz przyrostu wykluczona migawka leżąca między bazą a najnowszą też nie jest niesiona: silniki wysyłają wtedy te same dane jako łańcuch kroków `-i` przez migawki niewykluczone (migawki skopiowane wcześniej nie są usuwane). PREFIKS to nazwa rodziny migawek: tylko litery, cyfry i `_ . : -` |
 | `-t` | Drugi argument to DOKŁADNY dataset do zapisu, a nie baza, pod którą dopisuje się nazwę źródła. Używane przez odzysk, gdzie kopia musi wrócić na swoją oryginalną ścieżkę. Odmowa przy kilku datasetach, bez bazy i z `-R` |
 | `-z` / `-Z` | Kompresuj strumień zstd (`-Z` to synonim `-z`). Domyślnie włączone wobec zdalnego celu |
@@ -915,11 +915,18 @@ kolejności, a zasięg każdego szczebla zaczyna się tam, gdzie kończy się po
 
 | Flaga | Szczebel | Szerokość kubełka | Zachowany ocalały |
 |---|---|---|---|
-| `-H<N>` | Godzinowy | 1 godzina | najnowsza migawka w tej godzinie |
-| `-D<N>` | Dzienny | 1 doba, zaraz po końcu zasięgu godzinowego | najnowsza migawka w tej dobie |
-| `-W<N>` | Tygodniowy | 1 tydzień, zaraz po końcu dziennego | najnowsza migawka w tym tygodniu |
-| `-M<N>` | Miesięczny | 30 dni, zaraz po końcu tygodniowego | najnowsza migawka w tym miesiącu |
-| `-Y<N>` | Roczny | 365 dni, zaraz po końcu miesięcznego | najnowsza migawka w tym roku |
+| `-H<N>` | Godzinowy | 1 godzina zegarowa | najnowsza migawka w tej godzinie |
+| `-D<N>` | Dzienny | 1 doba czasu lokalnego, zaraz po końcu zasięgu godzinowego | najnowsza migawka w tej dobie |
+| `-W<N>` | Tygodniowy | 1 tydzień (poniedziałek-niedziela), zaraz po końcu dziennego | najnowsza migawka w tym tygodniu |
+| `-M<N>` | Miesięczny | 1 miesiąc kalendarzowy, zaraz po końcu tygodniowego | najnowsza migawka w tym miesiącu |
+| `-Y<N>` | Roczny | 1 rok kalendarzowy, zaraz po końcu miesięcznego | najnowsza migawka w tym roku |
+
+Kubełki są kalendarzowe (czas lokalny hosta, który sprząta; godziny w UTC), więc kubełek nie przesuwa
+się z biegu na bieg i trzyma swojego ocalałego, dopóki szczebel go nie odrzuci. Kubełek z „teraz” jest
+pierwszym kubełkiem pierwszego szczebla: `-D7` to dziś i sześć poprzednich dni; dopóki nie ma w nim
+żadnej migawki, pierwszym jest poprzedni. Pierwszy kubełek
+następnego szczebla to ta część tygodnia, miesiąca albo roku, której nie objęły drobniejsze. Migawka
+nowsza niż sam bieg (zrobiło ją w tym czasie inne zadanie) zostaje.
 
 Pominięta litera po prostu nie ma szczebla (`-H24 -D7` samo to prawidłowa drabina dwuszczeblowa).
 Pusty kubełek (dziura w kadencji samego źródła) nie ma ocalałego i nic nie jest zmyślane, by go

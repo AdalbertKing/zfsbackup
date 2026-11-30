@@ -4,6 +4,31 @@ Every release of this repository is one commit; its message and the `RELEASE-OF`
 development revision it was built from. Releases between tagged versions are listed here only
 when they change how the tool is used.
 
+## [Unreleased]
+
+## [1.0.37] — 2026-11-30
+
+- **Vacuum replica: its own retention, three variants.** The wizard and the replica's edit offer
+  10 daily, 8 weekly and 12, 36 or 60 monthly snapshots on the disk; hourly and yearly ones are not
+  copied. The numbers do not come from the relation. A replica with other numbers (`--vacuum=` on the
+  command line) shows them and may keep them. The proposed time is 4:00, after the source's night
+  snapshots. The plan names the tiers the source does not have, the datasets that get no copy because
+  they hold only skipped snapshots, and the families copied and never destroyed.
+
+- **GFS ladder (`delsnaps.sh -G`): weeks, months and years fill up.** Buckets are now calendar hours,
+  days, weeks, months and years. Counted back from "now", their edges moved with every run: with several
+  rungs on one pattern (`gfs = yes`) nothing outlived the daily rung for long -- 80 daily snapshots under
+  `-D5 -W4 -M2` left 6 -- and with `-M` alone (templates `*-gfs`) February's monthly snapshot was
+  destroyed next to March's. A snapshot taken by another job during the run is no longer destroyed. The
+  first run after the update may destroy a snapshot that shares its calendar day, week or month with a
+  newer one.
+
+- **A dataset that drops out of a passive copy is reported** (owner note #50). Under `-e -R` with `-E`, a
+  dataset left with snapshots of skipped families only was skipped with rc 0 and no word, while the rest
+  was copied. The run now names it (`NOT COPIED: ...`) and the daily report carries a WARNING. The run's status,
+  the cron lines and the datasets with no snapshots, with Proxmox's own ones only, or excluded by `-X`,
+  stay as they were.
+
 ## [1.0.36] — 2026-11-30
 
 - **Restore from a disk** (owner note #32). A container without its own snapshot names the datasets

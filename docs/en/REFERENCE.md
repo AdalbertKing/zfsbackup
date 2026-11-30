@@ -643,7 +643,7 @@ Usage: snapsend.sh [options] DATASETS [REMOTE]
 | Flag | Meaning |
 |---|---|
 | `-m <MESSAGE>` | Prefix for the new snapshot's name. Omitting it is legal but warned about, see below |
-| `-e` | Use the existing latest snapshot instead of creating a new one. A named dataset without snapshots fails the run. Under `-R` a member without snapshots is skipped; when the whole subtree has no snapshot at all, the run logs "nothing to copy" and ends rc 0, but when snapshots exist and none can be adopted (wrong family, all excluded by `-E`) the run fails. The Proxmox-reserved families (`__replicate_`, `vzdump`, `__migration__`) are never adopted as the newest/base under `-e`, with or without `-E`; an `-m` that names one of them (`-e -m __replicate_`) opts that family out of this. A dataset with only reserved snapshots refuses ("Every source snapshot on '<dataset>' matches an -E exclusion"), and under `-R` it is skipped as scaffolding |
+| `-e` | Use the existing latest snapshot instead of creating a new one. A named dataset without snapshots fails the run. Under `-R` a member without snapshots is skipped; when the whole subtree has no snapshot at all, the run logs "nothing to copy" and ends rc 0, but when snapshots exist and none can be adopted (wrong family, all excluded by `-E`) the run fails. The Proxmox-reserved families (`__replicate_`, `vzdump`, `__migration__`) are never adopted as the newest/base under `-e`, with or without `-E`; an `-m` that names one of them (`-e -m __replicate_`) opts that family out of this. A dataset with only reserved snapshots refuses ("Every source snapshot on '<dataset>' matches an -E exclusion"), and under `-R` it is skipped as scaffolding. A member that holds other snapshots, all of them excluded by `-E`, is skipped too, but the end of the run names it (`NOT COPIED: <dataset> -- ...`, rc stays 0), and `zfs-job.sh` queues a WARNING "datasets not copied" for the daily report; give it a snapshot of a copied family, or exclude it with `-X` |
 | `-E <PREFIX>` | Used with `-e`: never adopt a snapshot whose name starts with PREFIX as the newest/base, even when it is newer (the newest non-excluded snapshot wins). Repeatable. For passive pickups of a foreign system's snapshots. For a stream that carries children (`-r`, the first copy under `-H`) excluded snapshots are looked up in the whole subtree; when the first stream cannot start without carrying one, nothing is sent and the log says why. Inside an incremental an excluded snapshot lying between the base and the newest is not carried either: the engines then send the same data as a chain of `-i` steps through the snapshots that are not excluded (snapshots copied earlier are not removed). A PREFIX is a snapshot family name: letters, digits and `_ . : -` only |
 | `-t` | The second argument is the EXACT dataset to write, not a base to append the source name under. Used by restore, where the copy has to land back at its original path. Refused with several datasets, without a base, and with `-R` |
 | `-z` / `-Z` | Compress the stream with zstd (`-Z` is a synonym for `-z`). On by default against a remote target |
@@ -901,11 +901,18 @@ walked in a fixed order, each tier's coverage starting where the previous one's 
 
 | Flag | Tier | Bucket width | Survivor kept |
 |---|---|---|---|
-| `-H<N>` | Hourly | 1 hour | newest snapshot in that hour |
-| `-D<N>` | Daily | 1 day, right after the hourly tier's coverage ends | newest snapshot in that day |
-| `-W<N>` | Weekly | 1 week, right after the daily tier ends | newest snapshot in that week |
-| `-M<N>` | Monthly | 30 days, right after the weekly tier ends | newest snapshot in that month |
-| `-Y<N>` | Yearly | 365 days, right after the monthly tier ends | newest snapshot in that year |
+| `-H<N>` | Hourly | 1 clock hour | newest snapshot in that hour |
+| `-D<N>` | Daily | 1 local day, right after the hourly tier's coverage ends | newest snapshot in that day |
+| `-W<N>` | Weekly | 1 week (Monday-Sunday), right after the daily tier ends | newest snapshot in that week |
+| `-M<N>` | Monthly | 1 calendar month, right after the weekly tier ends | newest snapshot in that month |
+| `-Y<N>` | Yearly | 1 calendar year, right after the monthly tier ends | newest snapshot in that year |
+
+The buckets are calendar ones (local time of the host that prunes, hours in UTC), so a bucket does
+not move from run to run and keeps its survivor until the rung drops it. The bucket holding "now" is
+the first one of the first rung: `-D7` is today and the six days before; while it holds no
+snapshot yet, the one before it is. The first bucket of a later
+rung is the part of that week, month or year the finer rungs left. A snapshot newer than the run
+itself (another job took it meanwhile) is kept.
 
 A letter left out simply has no rung (`-H24 -D7` alone is a valid two-tier ladder). An empty bucket
 (a gap in the source's own cadence) has no survivor and nothing is invented to fill it. Anything
