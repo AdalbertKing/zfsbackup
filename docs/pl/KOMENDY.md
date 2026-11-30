@@ -315,13 +315,19 @@ Pełne flagi: `zfs-backup.sh --help`. Czasowniki bez `--yes` tylko planują.
 | `prepare-media` | przygotuj dysk na nośnik repliki (**kasuje go**); `--list` pokazuje wolne dyski | `zfs-backup.sh prepare-media usbrep1 /dev/sdX --yes` |
 | `run-relation` | jedna kopia teraz każdego datasetu relacji, jej najdrobniejszym zainstalowanym zadaniem; odmowa, gdy relacja jest spauzowana | `zfs-backup.sh run-relation NAZWA` |
 | `replica-restart` | replika ze zerwanym łańcuchem zaczyna od nowa na tym samym dysku: pełna kopia obok starej, którą niszczy dopiero udana nowa | `zfs-backup.sh replica-restart usb1 --yes` |
+| `scrub-media` | scrub wymiennego nośnika repliki teraz, do końca, potem eksport. Sam z siebie nośnik dostaje scrub po udanej kopii, gdy ostatni scrub ma co najmniej 30 dni (albo po zakończonym resilverze); eksport czeka wtedy najwyżej 60 min, potem pauza i dokończenie przy następnej udanej kopii. Błędy i nieudany eksport: [WARNING] z monitora nośnika; każdy bieg pisze własny dziennik (`<NAME>.scrub-media.<run>.log`, zakładany przed startem), który kończy się wynikiem; kończy się „SAFE TO UNPLUG” tylko po eksporcie dysku przez ten bieg, każda inna linia END kończy się „DO NOT UNPLUG THE DISK.”; bieg zabity w trakcie nie ma linii END | `zfs-backup.sh scrub-media usb1 --yes`; GUI: `scrub-media usb1 --new-log`, potem `--yes --log=ŚCIEŻKA` |
+| `stop-replica` | przerywa trwającą kopię repliki (zawieszony dysk): TERM dla silnika i wszystkich procesów pod nim (`zfs send`, `zfs recv`), KILL po 10 s dla tych procesów, potem do 30 s na koniec silnika (inaczej rc 4); kolejne źródła i datasety tego biegu też nie ruszają (gdy bieg w 30 s po zatrzymaniu ani się nie skończy, ani nie dojdzie do odłączenia: rc 4, „NOT proved stopped”); zadanie potem odłącza nośnik. Migawka źródłowa zachowuje blokadę, a nośnik punkt wznowienia, więc następny bieg kontynuuje; komunikat podaje, jak zamiast tego zwolnić blokadę ręcznie. Procesu zawieszonego w jądrze (D) nie da się zabić: wtedy wisi sam dysk. Monitor nośnika robi to sam po 6 h bez zapisanych bajtów (CRITICAL, [ALERT]); `ZFS_STALL_STOP=0` to wyłącza | `zfs-backup.sh stop-replica usb1 --yes` |
 | `remove-replica` | zatrzymaj zadanie, a z `--install` usuń jego pliki stanu; kopia na nośniku zostaje, kopia trwająca w tej chwili jest nazwana i nie jest zatrzymywana | `zfs-backup.sh remove-replica usb1 --install` |
 | `install-media-trigger` / `remove-media-trigger` | opcjonalna reguła udev, która uruchamia repliki po pojawieniu się dysku z etykietą ZFS: tylko te repliki, których to nośnik (według GUID puli, a bez listy GUID według nazwy puli). Na hoście ze starszą regułą uruchom ponownie `install-media-trigger --install`. Zdjęcie reguły: `remove-media-trigger --remove` (bez flagi tylko plan; dawne `--install` nadal działa) | `zfs-backup.sh install-media-trigger --install` |
 
 Opcje `add-replica` warte znania: `--passive` (bez własnych snapshotów, niesie istniejące;
 `--exclude-family=A,B` pomija rodziny takie jak `__replicate_`), `--keep=N` (nośnik trzyma własnych N
-najnowszych snapshotów), `--media-guid=GUID` (dyski repliki według GUID puli, powtarzaj dla rotacji),
-`--on-insert=yes` (uruchom też po włożeniu dysku), `--schedule=auto|'30 2 * * *'|on-insert`.
+najnowszych snapshotów), `--vacuum='rodzina:N ...'` z `--passive` (odkurzacz: bez lustra, to, co źródło skasuje, zostaje na nośniku, który trzyma N najnowszych z każdej podanej rodziny; rodzin spoza listy nie kasuje; bieg musi iść częściej niż najkrótsze okno retencji źródła), `--media-guid=GUID` (dyski repliki według GUID puli, powtarzaj dla rotacji),
+`--on-insert=yes` (uruchom też po włożeniu dysku), `--schedule=auto|'30 2 * * *'|on-insert`,
+`--history=all|newest|auto:N` (co niosą **kolejne** biegi: wszystkie migawki pomiędzy -- domyślnie --,
+tylko różnicę do najnowszej, albo wybór silnika; bez znaczenia, gdy ostatnia wspólna migawka już
+zniknęła i zostaje zakładka). Pierwsza kopia repliki zaczyna od najnowszej migawki, więc starszych
+na nośniku nie ma; migawki późniejsze przychodzą z kolejnymi biegami.
 Przebiegi jednej repliki nigdy się nie nakładają: drugi kończy się z rc 75. Pierwsza kopia, która się
 nie zmieści na dysku, jest odrzucana, zanim cokolwiek zostanie zapisane. Zaszyfrowany dataset bez
 załadowanego klucza idzie tylko jako `--raw` (kopia zaszyfrowana); bez `--raw` polecenie odmawia

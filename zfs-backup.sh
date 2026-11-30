@@ -482,6 +482,21 @@ front end never edits the config file:
                                     reads was deleted and created again) starts again
                                     on the same disk: a full copy NEXT to the old one,
                                     which is destroyed only after the new one succeeded.
+  zfs-backup.sh scrub-media NAME [--yes] [--log=PATH] | NAME --new-log
+                                    Scrubs the replica's removable medium now, to the
+                                    end, then exports it. On its own the gate scrubs a
+                                    medium every 30 days after a good copy, waiting at
+                                    most 60 minutes before it pauses and exports. Each
+                                    run writes its own log (--new-log makes one first);
+                                    its last line says whether the disk was exported.
+  zfs-backup.sh stop-replica NAME [--yes]
+                                    Stops the replica's running copy: its engine and
+                                    every process under it get TERM, the processes KILL
+                                    after 10 s; its further sources do not start. The
+                                    job then detaches the medium; the next run resumes
+                                    from the hold and the resume point it left. The
+                                    monitor does this by itself after 6 h with no
+                                    bytes written (CRITICAL; ZFS_STALL_STOP=0: off).
   zfs-backup.sh remove-replica NAME [--install] [--yes]
                                     Stops the job. The copy on that medium is left
                                     alone -- it is still a copy. Removing the LAST
@@ -7113,7 +7128,7 @@ floor_rank() {   # <keep value> -> comparable integer on stdout
 # other people's sections and comments somebody wrote by hand.
 replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> <recursive 0|1> <media> <notify> <history> [warn] [crit] [passive 0|1]
     local file="$1" name="$2" source="$3" dst="$4" sched="$5" pref="$6" rec="$7" media="$8" notify="$9"
-    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}"
+    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}"
     local tmp; tmp=$(mktemp) || return 1
     awk -v want="[replica:$name]" '
         $0 == want { skip=1; next }
@@ -7141,6 +7156,7 @@ replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> 
         [ -n "$guids" ] && printf '\tmedia_guids = %s\n' "$guids"
         [ "$sched" != on-insert ] && [ "$oninsert" = yes ] && printf '\ton_insert = yes\n'
         [ -n "$keep" ] && printf '\tkeep      = %s\n' "$keep"
+        [ -n "$vacuum" ] && printf '\tvacuum    = %s\n' "$vacuum"
         [ "$rraw" = 1 ] && printf '\traw       = yes\n'
         :
     } >> "$tmp" || { rm -f "$tmp"; return 1; }
@@ -8672,7 +8688,7 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
         return $?
     fi
     local name="" source="" dst="" sched="" pref="replica_" rec=1 media="removable" notify="" history=""
-    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0
+    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0 vacuum=""
     local -a xchild=() mguids=()
     local config="" do_install=0 assume_yes=0 a _ans xfam=""
     # --source IS REPEATABLE, and also takes a comma list, so a front end can
@@ -8713,6 +8729,15 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
             --raw)         rraw=1 ;;
             --keep=*)      keep="${a#*=}"
                            case "$keep" in ''|*[!0-9]*|0*) die "add-replica: --keep='$keep' -- how many of the replica's own snapshots the medium keeps, a whole number above 0" ;; esac ;;
+            # #42 (owner 2026-11-29): the vacuum -- with --passive, no mirror, and the medium
+            # keeps N of each named family ("automated_hourly:48 automated_daily:30").
+            # gen-cron validates the list; the plan shows its verdict before anything is written.
+            --vacuum=*)    vacuum="${a#*=}"
+                           case "$vacuum" in *[!A-Za-z0-9._:\ -]*) die "add-replica: --vacuum='$vacuum' -- <family>:<count> entries separated by spaces, e.g. --vacuum='automated_hourly:48 automated_daily:30'" ;; esac
+                           # REV-20261129-B01 B1: the count is refused here too, not only by gen-cron.
+                           for _vt in $vacuum; do
+                               case "${_vt##*:}" in ''|*[!0-9]*|0*|???????*) die "add-replica: --vacuum entry '$_vt' -- the count is a whole number from 1 to 999999" ;; esac
+                           done ;;
             --notify=*)    notify="${a#*=}" ;;
             # Staleness thresholds (2026-10-08). Without them gen-cron derives
             # them from the schedule; an on-insert replica is watched only with them.
@@ -8747,6 +8772,8 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
     [ -n "$name" ] || die "usage: zfs-backup.sh add-replica NAME --source=DATASET [--source=DATASET2 ...] --dst=POOL/BASE [--schedule='10 * * * *'] [--fixed] [--install]"
     case "$name" in [-.]*|*[!A-Za-z0-9._-]*) die "add-replica: '$name' -- letters, digits, dot, dash, underscore only, not starting with a dot or dash (it names the medium and becomes the media gate's state file)" ;; esac
     [ "${#sources[@]}" -gt 0 ] || die "add-replica: --source= names the dataset on THIS host to copy (repeat it for more than one)"
+    [ -z "$vacuum" ] || [ "$passive" -eq 1 ] || die "add-replica: --vacuum needs --passive -- the vacuum carries the source's own snapshot families and takes none of its own"
+    [ -z "$vacuum" ] || [ -z "$keep" ] || die "add-replica: --vacuum and --keep -- the vacuum keeps N of each source family, --keep N of the replica's own; say one of them"
     if [ "$passive" -eq 1 ]; then
         [ "$_prefset" -eq 0 ] || die "add-replica: --passive takes no snapshots of its own, so --prefix=$pref names nothing -- say one of them"
         pref=""
@@ -8970,7 +8997,7 @@ REPEOF
             || { rm -f "$cand"; die "could not create the candidate config"; }
     fi
     replica_section_upsert "$cand" "$name" "$source" "$dst" "$sched" "$pref" "$rec" "$media" "$notify" "$history" "$mon_warn" "$mon_crit" "$passive" "$xflags" \
-        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" \
+        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" "$vacuum" \
         || { rm -f "$cand"; die "could not compose the [replica:$name] section"; }
 
     show_activation_proposal "$config" "$cand" || {
@@ -9095,11 +9122,11 @@ cmd_list_replicas() {
     # Parsed with awk rather than sourced: a config is data, never a program.
     local rows; rows=$(awk '
         /^\[replica:/ {
-            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw
+            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc
             name=$0; sub(/^\[replica:/,"",name); sub(/\]$/,"",name)
-            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; next
+            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; vc=""; next
         }
-        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw; name="" } next }
+        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc; name="" } next }
         name != "" {
             line=$0; sub(/^[ \t]+/,"",line)
             k=line; sub(/[ \t]*=.*$/,"",k)
@@ -9117,9 +9144,10 @@ cmd_list_replicas() {
             else if (k=="media_guids") mg=v
             else if (k=="on_insert" && v ~ /^(yes|1|true)$/) oi="yes"
             else if (k=="keep") kp=v
+            else if (k=="vacuum") vc=v
             else if (k=="raw" && v ~ /^(yes|1|true)$/) rw="yes"
         }
-        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw }
+        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc }
     ' "$config")
 
     local gate="$SCRIPT_DIR/zfs-media-gate.sh"
@@ -9135,7 +9163,7 @@ cmd_list_replicas() {
     # in the recursive slot: every field after the empty one shifted left.
     # Measured 2026-09-09 on pve9 with a temporary config. `|` cannot occur in a
     # dataset name, a cron schedule or a prefix.
-    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw; do
+    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw vc; do
         [ -n "$name" ] || continue
         pool="${dst%%/*}"
         present="unknown"; last=""
@@ -9243,8 +9271,8 @@ JSRC
             # media_key (W19b): the key file of an encrypted medium, by the pool name of
             # dst -- known without the disk in the slot.
             local _mk="$MEDIA_KEY_DIR/${dst%%/*}.key"; [ -s "$_mk" ] || _mk=""
-            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s"}' \
-                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid"
+            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s"}' \
+                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid"
         else
             printf '%-14s %-28s -> %-24s %-14s %-11s %s\n' "$name" "$src" "$dst" "$sched" "$hist" "$present"
             [ -n "$last" ] && printf '%-14s   last seen: %s\n' "" "$last"
@@ -9388,6 +9416,181 @@ cmd_replica_restart() {
         bash "$gate" detach "$pool" "$name" --engine-rc "$rc" || :
     fi
     return "$rc"
+}
+
+# stop-replica NAME [--yes] -- owner note #46b (2026-11-29): the GUI button "Przerwij bieg".
+# The gate does the stop (zfs-media-gate.sh stop: what is signalled, and why, is there);
+# this verb finds the replica's pool and label and says what it would do.
+cmd_stop_replica() {
+    local name="" yes=0 config="" a
+    for a in "$@"; do
+        case "$a" in
+            --yes|-y)   yes=1 ;;
+            --config=*) config="${a#*=}" ;;
+            -*)         die "stop-replica: unknown option '$a' (only --yes, --config=)" ;;
+            *)          [ -z "$name" ] || die "stop-replica: takes exactly one NAME"; name="$a" ;;
+        esac
+    done
+    [ -n "$name" ] || die "usage: zfs-backup.sh stop-replica NAME [--yes]"
+    local resolver_user; resolver_user="$(cron_target_user)"
+    cron_context_resolve adopt "$config" "$resolver_user" "" ""
+    config="$CRON_CTX_FILE"
+    grep -qxF "[replica:$name]" "$config" 2>/dev/null || die "stop-replica: there is no [replica:$name] in $config"
+    local dst pool gate="$SCRIPT_DIR/zfs-media-gate.sh"
+    dst=$(awk -v w="[replica:$name]" '$0==w{f=1;next} /^\[/{f=0} f&&/^[ \t]*dst[ \t]*=/{sub(/^[^=]*=[ \t]*/,"");print;exit}' "$config")
+    [ -n "$dst" ] || die "stop-replica: [replica:$name] names no dst"
+    pool="${dst%%/*}"
+    if ! bash "$gate" running "$pool" "$name" 2>&1; then
+        echo "stop-replica '$name': no copy is running -- nothing to stop."
+        return 1
+    fi
+    echo "stop-replica '$name': TERM to the engine and every process under it (zfs send, zfs recv), KILL to those processes after 10 s, the same for any further source the job starts; the job then detaches '$pool'. The next run resumes from where this one stopped."
+    if [ "$yes" -ne 1 ]; then
+        echo "plan only. Re-run with --yes to do it. Nothing was changed."
+        return 0
+    fi
+    bash "$gate" stop "$pool" "$name" 2>&1
+}
+
+# scrub-media NAME [--yes] [--log=PATH] | NAME --new-log -- the GUI button of owner note #29
+# (2026-11-29): scrub the replica's removable medium now, to the end. Attached and detached
+# through the gate as a cron run is; between them the gate's `scrub` verb scrubs with no time
+# limit (MEDIA_SCRUB_WAIT=0) whatever the date, and records it for the age monitor. Detach gets
+# no --source, so the medium is NOT marked current: no copy happened.
+#
+# ONE RUN, ONE LOG (REV-20261129-B02 round 3). Every run writes its own log, created with a
+# PENDING first line before anything touches the disk; its LAST line is that run's outcome.
+# `--new-log` only creates such a log and prints its path: the GUI calls it first, so the run
+# record exists before it hands the run to the background with `--log=PATH`. `--yes --log`
+# takes only a log that still holds nothing but its PENDING line: a second launch, or an old
+# log with an outcome in it, is refused. No log, no run: an outcome nobody can read is not given.
+cmd_scrub_media() {
+    local name="" yes=0 config="" a newlog=0 log=""
+    for a in "$@"; do
+        case "$a" in
+            --yes|-y)   yes=1 ;;
+            --config=*) config="${a#*=}" ;;
+            --new-log)  newlog=1 ;;
+            --log=*)    log="${a#*=}" ;;
+            -*)         die "scrub-media: unknown option '$a' (only --yes, --config=, --new-log, --log=)" ;;
+            *)          [ -z "$name" ] || die "scrub-media: takes exactly one NAME"; name="$a" ;;
+        esac
+    done
+    [ -n "$name" ] || die "usage: zfs-backup.sh scrub-media NAME [--yes] [--log=PATH] | NAME --new-log"
+    local resolver_user; resolver_user="$(cron_target_user)"
+    cron_context_resolve adopt "$config" "$resolver_user" "" ""
+    config="$CRON_CTX_FILE"
+    grep -qxF "[replica:$name]" "$config" 2>/dev/null || die "scrub-media: there is no [replica:$name] in $config"
+    local dst media guids
+    dst=$(awk -v w="[replica:$name]" '$0==w{f=1;next} /^\[/{f=0} f&&/^[ \t]*dst[ \t]*=/{sub(/^[^=]*=[ \t]*/,"");print;exit}' "$config")
+    media=$(awk -v w="[replica:$name]" '$0==w{f=1;next} /^\[/{f=0} f&&/^[ \t]*media[ \t]*=/{sub(/^[^=]*=[ \t]*/,"");print;exit}' "$config")
+    guids=$(awk -v w="[replica:$name]" '$0==w{f=1;next} /^\[/{f=0} f&&/^[ \t]*media_guids[ \t]*=/{sub(/^[^=]*=[ \t]*/,"");print;exit}' "$config")
+    [ -n "$dst" ] || die "scrub-media: [replica:$name] names no dst"
+    local pool="${dst%%/*}"
+    [ "$media" = removable ] || die "scrub-media: '$name' is not on a removable medium -- its pool stays imported, scrub it directly: zpool scrub $pool"
+    local logdir="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}"
+    if [ "$newlog" -eq 1 ]; then
+        scrub_media_new_log "$logdir" "$name" || return 2
+        return 0
+    fi
+    echo "scrub-media '$name': attach '$pool' through the gate, scrub it to the end (no time limit; hours on a large disk), then export it."
+    echo "log: a new file $logdir/$name.scrub-media.<run>.log for each run (its last line says whether the disk was exported)"
+    if [ "$yes" -ne 1 ]; then
+        echo "plan only. Re-run with --yes to do it. Nothing was changed."
+        return 0
+    fi
+    if [ -z "$log" ]; then
+        log=$(scrub_media_new_log "$logdir" "$name") || return 2
+        log="${log#log: }"
+        echo "log: $log"
+    fi
+    # The log is this run's for the whole run: two launches with one log path cannot both
+    # pass the PENDING check and then write into one file.
+    if ! { exec 9>>"$log"; } 2>/dev/null || ! flock -n 9; then
+        echo "scrub-media: REFUSING --log=$log: another run holds this log -- nothing was done." >&2
+        return 2
+    fi
+    scrub_media_log_ok "$logdir" "$name" "$log" || return 2
+    local rc=0 trc=0
+    scrub_media_run "$pool" "$name" "$dst" "$guids" 2>&1 | tee -a "$log"; rc=${PIPESTATUS[0]} trc=${PIPESTATUS[1]}
+    if [ "$trc" -ne 0 ]; then
+        echo "scrub-media: the log $log could not be written to the end -- whatever it says is not this run's outcome. DO NOT UNPLUG THE DISK until 'zpool list' shows '$pool' is gone." >&2
+        [ "$rc" -eq 0 ] && rc=2
+    fi
+    return "$rc"
+}
+# scrub_media_log_ok LOGDIR NAME LOG: rc 0 only for a run log of NAME in LOGDIR that holds
+# nothing but its PENDING line -- a second launch, or a log with an outcome, is refused.
+scrub_media_log_ok() {
+    local logdir="$1" name="$2" log="$3"
+    case "$log" in
+        "$logdir/$name.scrub-media."*.log) ;;
+        *) echo "scrub-media: REFUSING --log=$log: not a run log of '$name' in $logdir -- nothing was done." >&2; return 1 ;;
+    esac
+    if [ ! -f "$log" ] || [ "$(grep -c '' "$log" 2>/dev/null)" != 1 ] || ! grep -q '^PENDING run ' "$log" 2>/dev/null; then
+        echo "scrub-media: REFUSING --log=$log: it is not a fresh PENDING log (missing, or a run already wrote to it) -- nothing was done." >&2
+        return 1
+    fi
+}
+# scrub_media_new_log LOGDIR NAME: create this run's log with its PENDING line (noclobber: a
+# name already there is never reused) and print "log: PATH". rc 1 = no log; its callers return 2, so no run.
+scrub_media_new_log() {
+    local logdir="$1" name="$2" id log
+    id="$(date '+%Y%m%d-%H%M%S').$$"
+    log="$logdir/$name.scrub-media.$id.log"
+    if ! mkdir -p "$logdir" 2>/dev/null \
+       || ! ( set -o noclobber; printf 'PENDING run %s: scrub-media %s was started, no outcome yet. DO NOT UNPLUG THE DISK.\n' "$id" "$name" > "$log" ) 2>/dev/null; then
+        echo "scrub-media: REFUSING: cannot create the run log $log -- without it nobody can read the outcome, so nothing was started." >&2
+        return 1
+    fi
+    echo "log: $log"
+}
+# scrub_media_run POOL NAME DST GUIDS: attach, scrub, detach; the last line is the outcome.
+# Round 3: the pin is the GUID the gate's attach verified (MEDIA_ATTACH_GUID_FILE), and "SAFE TO
+# UNPLUG" needs detach rc 0 AND the word `exported` that this run's detach wrote (MEDIA_OUTCOME).
+# Both files live in a private directory of this run only. Round 4: "SAFE TO UNPLUG." ends only
+# that line; every other line the log can end with (the PENDING one too, round 5) ends
+# "DO NOT UNPLUG THE DISK." or does not say it, so nothing else matches the GUI's rule.
+scrub_media_run() {
+    local pool="$1" name="$2" dst="$3" guids="$4"
+    local gate="$SCRIPT_DIR/zfs-media-gate.sh" a_rc=0 s_rc=0 d_rc=0 g run out
+    echo "$(date '+%F %T') scrub-media '$name' start"
+    if ! run=$(mktemp -d "${TMPDIR:-/tmp}/scrub-media.XXXXXX" 2>/dev/null); then
+        echo "$(date '+%F %T') scrub-media '$name' END rc=2: no private run directory could be made -- nothing was done. DO NOT UNPLUG THE DISK."
+        return 2
+    fi
+    MEDIA_ATTACH_GUID_FILE="$run/guid" bash "$gate" attach "$pool" "$name" --dataset "$dst" ${guids:+--guids "$guids"}; a_rc=$?
+    if [ "$a_rc" -ne 0 ]; then
+        rm -rf "$run"
+        echo "$(date '+%F %T') scrub-media '$name' END rc=1: the medium '$pool' could not be attached (gate rc=$a_rc) -- nothing was done by this run (another run may hold the disk). DO NOT UNPLUG THE DISK."
+        return 1
+    fi
+    g=$(head -n 1 "$run/guid" 2>/dev/null)
+    case "$g" in
+        ''|*[!0-9]*)
+            rm -rf "$run"
+            echo "$(date '+%F %T') scrub-media '$name' END rc=2: attach did not hand over the identity it verified -- no scrub and no export; '$pool' stays as attach left it. DO NOT UNPLUG THE DISK."
+            return 2 ;;
+    esac
+    # The gate's own verb: it scrubs whoever imported the pool. The detach then exports only
+    # what attach imported (the scrub is finished, so it does not scrub again: not due).
+    MEDIA_SCRUB_GUID="$g" MEDIA_SCRUB_WAIT=0 bash "$gate" scrub "$pool" "$name"; s_rc=$?
+    MEDIA_SCRUB_GUID="$g" MEDIA_OUTCOME="$run/outcome" bash "$gate" detach "$pool" "$name" --engine-rc "$s_rc"; d_rc=$?
+    out=$(head -n 1 "$run/outcome" 2>/dev/null); rm -rf "$run"
+    if [ "$d_rc" -ne 0 ]; then
+        echo "$(date '+%F %T') scrub-media '$name' END rc=2: scrub rc=$s_rc; '$pool' was NOT exported (gate rc=$d_rc, ${out:-no outcome}). DO NOT UNPLUG THE DISK."
+        return 2
+    fi
+    case "$out" in
+        exported)
+            echo "$(date '+%F %T') scrub-media '$name' END rc=$s_rc: scrub rc=$s_rc; '$pool' exported by this run. SAFE TO UNPLUG." ;;
+        left_alone)
+            echo "$(date '+%F %T') scrub-media '$name' END rc=$s_rc: scrub rc=$s_rc; '$pool' stays imported (this run did not import it); export it by hand first (zpool export $pool). DO NOT UNPLUG THE DISK." ;;
+        *)
+            echo "$(date '+%F %T') scrub-media '$name' END rc=2: scrub rc=$s_rc; detach gave no export outcome (${out:-none}). DO NOT UNPLUG THE DISK."
+            return 2 ;;
+    esac
+    return "$s_rc"
 }
 
 # A replica that takes snapshots of its own and reads one of these copies starts
@@ -24173,6 +24376,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         show-tiers)       shift; cmd_show_tiers "$@" ;;
         set-tiers)        shift; cmd_set_tiers "$@" ;;
         replica-restart)  shift; cmd_replica_restart "$@" ;;
+        scrub-media)      shift; cmd_scrub_media "$@" ;;
+        stop-replica)     shift; cmd_stop_replica "$@" ;;
         run-replicas)     shift; cmd_run_replicas "$@" ;;
         run-relation)     shift; cmd_run_relation "$@" ;;
         settings)         shift; cmd_settings "$@" ;;

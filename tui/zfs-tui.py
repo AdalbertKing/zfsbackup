@@ -1871,7 +1871,7 @@ def own_inline_prunes(j):
             break
     if not own_tag:
         return []
-    # P2 #40 F2 (PAGOK 2026-11-26): jedna linia wysylki dla dwoch datasetow niesie znacznik
+    # P2 #40 F2 (Site-X 2026-11-26): jedna linia wysylki dla dwoch datasetow niesie znacznik
     # "(a+b)", a porzadki zrodla sa osobne: "(a)" i "(b)". Skladnik znacznika liczy sie
     # tylko z linia, ktora czysci scope TEGO zadania (cala sciezka, nie przedrostek).
     parts = [t for t in own_tag.split("+") if t] if "+" in own_tag else []
@@ -4924,7 +4924,7 @@ def replica_disk_words(r):
     if r.get("prefix") == "-":
         if r.get("history") and r["history"] not in ("all",):
             return _(u"tylko najnowsza migawka kolektora (historia: tylko różnica -- pośrednie nie trafiają)")
-        return _(u"to samo co kolektor: wszystkie jego migawki, także pośrednie")
+        return _(u"migawki kolektora od pierwszej kopii, także pośrednie, póki kolektor je trzyma")
     n = replica_keep_n(r)
     f = (r.get("schedule") or "").split()
     span = u""

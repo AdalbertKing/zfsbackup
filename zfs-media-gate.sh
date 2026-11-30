@@ -58,7 +58,7 @@ source "$_GATE_DIR/lib-backup-common.sh"
 
 usage() {
     cat >&2 <<'EOF'
-Usage: zfs-media-gate.sh <attach|detach|status|age|forget|running> <pool> <label> [--dataset D] [--dir DIR]...
+Usage: zfs-media-gate.sh <attach|detach|status|age|forget|running|scrub|stop> <pool> <label> [--dataset D] [--dir DIR]...
                          [--source DS]... [--prefix P|-] [--stats FILE] [--quiet]
 
   --prefix - means ANY snapshot: a passive replica takes none of its own.
@@ -81,6 +81,14 @@ Usage: zfs-media-gate.sh <attach|detach|status|age|forget|running> <pool> <label
            1 no. Changes nothing.
   forget   remove this replica's state files (remove-replica). 0 done; 75 a
            copy is running -- its own run records stay for its detach.
+  scrub    scrub the imported pool now, whatever the date, within
+           MEDIA_SCRUB_WAIT (0 = no limit), and record it for `age`. Imports and
+           exports nothing (scrub-media brackets it with attach/detach).
+           0 done or paused; 1 not imported; 2 the scrub could not run.
+  stop     stop the copy holding this medium (a hung disk): its engine fails the
+           transfer and the job detaches; the resume point stays. --expect
+           PID:START stops only that run. 0 stopped; 1 none running; 3 not
+           copying now; 4 the engine outlived the stop; 5 not the expected run.
 EOF
     exit 2
 }
@@ -96,7 +104,7 @@ EOF
 VERB=""; POOL=""; LABEL=""; DATASET=""; STATS=""; QUIET=0; _own=0; _erc=0; _fm=""
 _skip=no; _rec_guid=""; _rec_snap=""; _now_guid=""; _new_snap=""; _src=""
 RECURSIVE=0; _need=0; _new=""; _ok=""; _b=""; _free=""
-SOURCE=""; PREFIX=""; ENGINE_RC=""; AGE_WARN=""; AGE_CRIT=""
+SOURCE=""; PREFIX=""; ENGINE_RC=""; AGE_WARN=""; AGE_CRIT=""; STOP_PIN=""
 # --prefix - : ANY snapshot (a passive replica, which takes none of its own and
 # carries every family already there -- owner note 20, 2026-10-08). PREFIX is
 # then empty, so "@${PREFIX}" matches every snapshot name; has_family says the
@@ -152,6 +160,7 @@ while [ "$#" -gt 0 ]; do
         --recursive)  RECURSIVE=1; shift ;;
         --source)     _msrc_add "${2:-}"; shift 2 ;;
         --source=*)   _msrc_add "${1#--source=}"; shift ;;
+        --expect)     STOP_PIN="${2:-}"; STOP_PIN="${STOP_PIN/:/ }"; STOP_PIN_SET=1; shift 2 ;;
         --engine-rc)   ENGINE_RC="${2:-}"; shift 2 ;;
         --engine-rc=*) ENGINE_RC="${1#--engine-rc=}"; shift ;;
         --guids)      ALLOWED_GUIDS="${2:-}"; shift 2 ;;
@@ -172,7 +181,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$PREFIX" = "-" ] && { PREFIX=""; PREFIX_ANY=1; }
 [ -n "$VERB" ] && [ -n "$POOL" ] && [ -n "$LABEL" ] || usage
-case "$VERB" in attach|detach|status|age|forget|running) ;; *) echo "unknown verb: $VERB" >&2; usage ;; esac
+case "$VERB" in attach|detach|status|age|forget|running|scrub|stop) ;; *) echo "unknown verb: $VERB" >&2; usage ;; esac
 
 # SOURCE is the first one, for the messages that name a dataset.
 [ "${#SOURCES[@]}" -gt 0 ] && SOURCE="${SOURCES[0]}"
@@ -190,9 +199,20 @@ command -v zpool >/dev/null || { echo "zfs-media-gate: 'zpool' not found in PATH
 STATE_DIR="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}"
 SEEN="$STATE_DIR/$LABEL.last-seen"
 OURS="$STATE_DIR/$LABEL.imported-by-us"
+SCRUBREC="$STATE_DIR/$LABEL.scrub"     # <epoch> <done|paused|failed> <errors> <health> (owner note #29)
+# <epoch> <failed|refused>: the last export of this medium by a detach did not happen. Removed
+# by the next export that succeeds. `age` turns it into a WARNING while the pool is still
+# imported (REV-20261129-B02 B3): "DO NOT UNPLUG" must outlive the job's log.
+EXPORTREC="$STATE_DIR/$LABEL.export"
 
 say() { [ "$QUIET" -eq 1 ] || printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
 emit() {
+    # The per-run outcome (REV-20261129-B02 round 3): scrub-media hands detach a file of its
+    # own run and calls the disk safe to unplug only on the word `exported` found there.
+    if [ -n "${MEDIA_OUTCOME:-}" ]; then
+        { printf '%s\n' "$1" > "$MEDIA_OUTCOME.tmp.$$" && mv -f "$MEDIA_OUTCOME.tmp.$$" "$MEDIA_OUTCOME"; } 2>/dev/null \
+            || rm -f "$MEDIA_OUTCOME.tmp.$$" 2>/dev/null
+    fi
     [ -n "$STATS" ] || return 0
     printf '{"time":"%s","script":"%s","pool":"%s","label":"%s","verb":"%s","status":"%s"}\n' \
         "$(date -u +%FT%TZ)" "$(basename "$0")" "$POOL" "$LABEL" "$VERB" "$1" \
@@ -226,6 +246,133 @@ bounded_export() {
     zpool export "$POOL" 2>/dev/null
 }
 pool_guid() { zpool get -H -o value guid "$POOL" 2>/dev/null; }
+
+# THE SCRUB OF THE MEDIUM (owner note #29, 2026-11-29: every 30 days by itself, after a good
+# copy; the export waits at most 60 minutes, then the scrub is paused and resumed at a later
+# attach). docs/project/DESIGN-MEDIA-SCRUB-2026-11-29.md. Lab the same day (ZFS 2.1.11 and
+# 2.2.10): a paused scrub survives export and import and resumes where it stopped; on 2.2 an
+# export during a running scrub is refused "pool is busy" -- so it is ALWAYS paused first.
+# The due date comes from the pool's own scan line: the disk carries its last scrub, so two
+# rotating disks under one label never share an answer.
+MEDIA_SCRUB_DAYS="${MEDIA_SCRUB_DAYS:-30}"
+MEDIA_SCRUB_WAIT="${MEDIA_SCRUB_WAIT:-3600}"   # 0 = no limit (GNU timeout: a duration of 0 disables it)
+scan_line() { LC_ALL=C zpool status "$POOL" 2>/dev/null | sed -n 's/^[[:space:]]*scan: //p' | head -n 1; }
+scrub_due() {   # rc 0 = start or resume one now
+    local s t
+    s="$(scan_line)"
+    # Only a resilver that is RUNNING is left alone (REV-20261129-B02 B2). A finished one
+    # stays in the scan line ("resilvered ... on <date>") until the next scan, and it is
+    # no proof of a recent scrub: it falls through to "due" below.
+    case "$s" in
+        "resilver in progress"*) return 1 ;;
+    esac
+    # `zfs-backup.sh scrub-media` (the GUI button): now, whatever the date -- and also when
+    # the automatic scrub is off (MEDIA_SCRUB_DAYS=0), which is about the automatic one only.
+    [ "${MEDIA_SCRUB_FORCE:-0}" = 1 ] && return 0
+    case "$MEDIA_SCRUB_DAYS" in ''|*[!0-9]*|0) return 1 ;; esac
+    case "$s" in
+        "scrub paused"*|"scrub in progress"*) return 0 ;;
+        "scrub repaired"*" on "*)
+            # A date that does not parse is a doubt, and a scrub only reads: due.
+            t="$(date -d "${s##* on }" +%s 2>/dev/null)" || return 0
+            [ $(( $(date +%s) - t )) -ge $(( MEDIA_SCRUB_DAYS * 86400 )) ] ;;
+        *) return 0 ;;   # none requested, canceled, unreadable
+    esac
+}
+export_record() {   # <failed|refused>
+    local tmp="$EXPORTREC.tmp.$$"
+    { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$(date +%s)" "$1" > "$tmp" && mv -f "$tmp" "$EXPORTREC"; } 2>/dev/null \
+        || rm -f "$tmp" 2>/dev/null || :
+}
+scrub_record() {   # <state> [errors] [health]
+    local tmp="$SCRUBREC.tmp.$$"
+    { mkdir -p "$STATE_DIR" && printf '%s %s %s %s\n' "$(date +%s)" "$1" "${2:--}" "${3:--}" > "$tmp" && mv -f "$tmp" "$SCRUBREC"; } 2>/dev/null \
+        || rm -f "$tmp" 2>/dev/null || :
+}
+# THE SAME MEDIUM AFTER THE WAIT (REV-20261129-B02 B1). The wait can last an hour, and a
+# rotated disk can be imported under the same pool NAME meanwhile. SCRUB_GUID is the GUID
+# the caller proved before the wait; every later act by name (pause, result, export) first
+# checks that the pool under that name is still it. Empty or unreadable = not the same.
+SCRUB_GUID=""
+same_medium() { local g; g="$(pool_guid)"; [ -n "$SCRUB_GUID" ] && [ -n "$g" ] && [ "$g" = "$SCRUB_GUID" ]; }
+# A pin passed by scrub-media (REV-20261129-B02 round 3): SET means required. Set but empty or
+# not a number is a failed pin and is refused; unset is a direct call that pins what is there.
+scrub_pin() {   # -> SCRUB_GUID; rc 1 = the required pin is missing or malformed
+    if [ "${MEDIA_SCRUB_GUID+set}" = set ]; then
+        case "$MEDIA_SCRUB_GUID" in
+            ''|*[!0-9]*) say "REFUSING: the medium identity scrub-media verified at its attach is missing or malformed ('$MEDIA_SCRUB_GUID') -- '$POOL' is neither scrubbed nor exported by this run."
+                         return 1 ;;
+        esac
+        SCRUB_GUID="$MEDIA_SCRUB_GUID"
+    else
+        SCRUB_GUID="$(pool_guid)"
+    fi
+}
+# The GUID attach accepted, for scrub-media (round 3): the pin is what attach verified, never a
+# medium adopted after attach returned. Not written = the caller fails closed.
+publish_guid() {   # <guid>
+    [ -n "${MEDIA_ATTACH_GUID_FILE:-}" ] || return 0
+    case "$1" in ''|*[!0-9]*) return 0 ;; esac
+    { printf '%s\n' "$1" > "$MEDIA_ATTACH_GUID_FILE.tmp.$$" && mv -f "$MEDIA_ATTACH_GUID_FILE.tmp.$$" "$MEDIA_ATTACH_GUID_FILE"; } 2>/dev/null \
+        || rm -f "$MEDIA_ATTACH_GUID_FILE.tmp.$$" 2>/dev/null
+    return 0
+}
+# scrub_window: rc 0 = done, paused, not due or not started (the export may follow);
+# rc 3 = the pool under this name is no longer the medium of SCRUB_GUID -- nothing more is
+# done to it by name, and the caller must not export it.
+scrub_window() {
+    scrub_due || return 0
+    same_medium || { say "WARNING: the identity of '$POOL' cannot be proved before the scrub (guid ${SCRUB_GUID:-unknown}, now $(pool_guid | sed 's/^$/unreadable/')) -- no scrub, and no export by this run."; scrub_record failed; emit scrub_identity; return 3; }
+    command -v timeout >/dev/null 2>&1 || { say "note: no 'timeout' here -- the scrub of '$POOL' is not started, it could hold the export without a limit."; return 0; }
+    local s wrc e h lim="at most ${MEDIA_SCRUB_WAIT}s"
+    [ "$MEDIA_SCRUB_WAIT" = 0 ] && lim="with no time limit"
+    s="$(scan_line)"
+    case "$s" in
+        "scrub in progress"*) say "a scrub of '$POOL' is already running; waiting $lim." ;;
+        *)  if ! zpool scrub "$POOL" 2>/dev/null; then
+                say "WARNING: could not start a scrub of '$POOL' (${s:-no scan line}) -- exporting without it."
+                scrub_record failed; emit scrub_failed; return 0
+            fi
+            say "scrub of '$POOL' started (last: ${s:-unknown}); waiting $lim." ;;
+    esac
+    timeout "$MEDIA_SCRUB_WAIT" zpool wait -t scrub "$POOL" 2>/dev/null; wrc=$?
+    if ! same_medium; then
+        say "WARNING: '$POOL' is no longer the medium this run scrubbed (guid $SCRUB_GUID, now $(pool_guid | sed 's/^$/unreadable/')). Nothing more is done to it: no pause, no export."
+        scrub_record failed; emit scrub_identity; return 3
+    fi
+    if [ "$wrc" -eq 0 ]; then
+        s="$(scan_line)"
+        e="$(printf '%s' "$s" | sed -n 's/.* with \([0-9][0-9]*\) errors.*/\1/p')"
+        h="$(zpool list -H -o health "$POOL" 2>/dev/null)"
+        # An incomplete result (no error count or no health) is a failed scrub, never a
+        # clean one (REV-20261129-B02 note).
+        case "$s" in
+            "scrub repaired"*) [ -n "$e" ] && [ -n "$h" ] ;;
+            *) false ;;
+        esac || {
+            say "WARNING: the scrub of '$POOL' ended without a complete result (scan: ${s:-none}; health: ${h:-unreadable})."
+            scrub_record failed "${e:--}" "${h:--}"; emit scrub_failed; return 0; }
+        scrub_record done "$e" "$h"
+        if [ "$e" != 0 ] || [ "$h" != ONLINE ]; then
+            say "WARNING: the scrub of '$POOL' found $e error(s), pool $h. Run 'zpool status -v $POOL' with the disk attached before trusting the copy on it."
+            emit scrub_errors
+        else
+            say "scrub of '$POOL' finished: $s"
+            emit scrub_done
+        fi
+        return 0
+    fi
+    # Not finished in time (or the wait failed): pause, so the export is not refused busy.
+    if zpool scrub -p "$POOL" 2>/dev/null; then
+        scrub_record paused
+        say "scrub of '$POOL' paused after ${MEDIA_SCRUB_WAIT}s (wait rc $wrc); the next good copy of this medium resumes it."
+        emit scrub_paused
+    else
+        scrub_record failed
+        say "WARNING: could not pause the scrub of '$POOL' (wait rc $wrc) -- the export may be refused as busy."
+        emit scrub_failed
+    fi
+}
 
 # The GUID of the medium in the slot, WITHOUT importing it. `zpool import`'s scan
 # prints `id: <guid>` for every importable pool, which is what makes a per-medium
@@ -320,12 +467,17 @@ CURRENT="$STATE_DIR/$LABEL.current"
 # longer alive is a run that died; its record is ignored.
 RUNNING="$STATE_DIR/$LABEL.running"
 proc_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
-running_holder() {   # -> "pid since" of a LIVE run holding this medium, or nothing
+running_claim() {   # -> "pid start since" of a LIVE run holding this medium, or nothing
     local pid st since
     [ -r "$RUNNING" ] || return 0
     read -r pid st since < "$RUNNING" 2>/dev/null || return 0
     case "$pid$st$since" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$(proc_start "$pid")" = "$st" ] && printf '%s %s\n' "$pid" "$since"
+    [ "$(proc_start "$pid")" = "$st" ] && printf '%s %s %s\n' "$pid" "$st" "$since"
+    return 0
+}
+running_holder() {   # -> "pid since" of a LIVE run holding this medium, or nothing
+    local c; c=$(running_claim)
+    [ -n "$c" ] && printf '%s %s\n' "${c%% *}" "${c##* }"
     return 0
 }
 running_since() { date -d "@${1#* }" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "${1#* }"; }
@@ -334,7 +486,164 @@ clear_running() {   # only this run's record
     [ "${h%% *}" = "$PPID" ] && rm -f "$RUNNING" 2>/dev/null
     return 0
 }
+# STOPPING A HUNG COPY (#46b, owner 2026-11-29: a GUI button, and the monitor by itself at
+# CRITICAL). Measured on pve10 the same day with the replica's own cron line:
+#   - The holder in .running is the job's inner `sh`; its child snapget.sh/snapsend.sh is the
+#     engine. TERM to the job's wrappers made zfs-job log END rc=143 while the engine, now
+#     PPID 1, copied on for minutes: so only the ENGINE's descendants are signalled.
+#   - TERM to them ends `zfs send`; a `zfs recv` that hangs (D, or stopped) ignores it, and
+#     KILL after MEDIA_STOP_WAIT seconds ends it unless it is in D. The engine then ends
+#     (progress record `interrupted`, rc 143), and the job goes on to its detach.
+#   - The in-flight hold and the receive token on the medium STAY. That is the engine's own
+#     policy for a failed transfer: the next run resumes from them. The hold is named here,
+#     with how to release it by hand; this verb does not trade the resume away.
+# rc 0 stopped; 1 nothing running; 3 not copying now (attach/detach/scrub); 4 the engine
+# outlived the stop (a process in D: the medium hangs in the kernel), or the run neither ended
+# nor reached its detach in MEDIA_STOP_IDLE seconds after it; 5 the run is not the
+# one that was assessed (pinned stop only).
+# Identity, not numbers (REV FYI on #1405): every pid is carried with its start time from
+# /proc and re-read just before a signal; a pid that now belongs to another process is not
+# signalled. The automatic stop in `age` passes the holder it measured as stalled ("pid
+# start"); a different holder -- the stalled run ended and a new one took the medium in
+# between -- is refused (rc 5), never stopped. The manual `stop` verb passes no pin: it
+# stops whatever copy holds the medium when it is called, and says which.
+# The tree is walked only under a root proved to be the original one (REV-20261130-B01 B1). A
+# child's parent and start time come from ONE read of its stat, and the root's identity is
+# checked after it: a root that still has its start time then had it at that read too.
+proc_pst() { awk '{print $4, $22}' "/proc/$1/stat" 2>/dev/null; }   # "ppid start", one read
+stop_desc() {   # <pid> <start> -> "pid:start" of every descendant of exactly that process
+    local p pp ps
+    same_proc "$1" "$2" || return 0
+    for p in $(pgrep -P "$1" 2>/dev/null); do
+        pp=""; ps=""
+        read -r pp ps <<< "$(proc_pst "$p")"
+        [ "$pp" = "$1" ] && [ -n "$ps" ] && same_proc "$1" "$2" || continue
+        echo "$p:$ps"
+        stop_desc "$p" "$ps"
+    done
+}
+same_proc() { [ -n "$2" ] && [ "$(proc_start "$1")" = "$2" ]; }   # pid start
+# THE RUN, not one transfer (counterexamples on the package, 2026-11-30). A replica of several
+# sources is one `for s in ...` line that starts the next engine after a failed one, and one
+# `-R` engine goes on to its next dataset. So the engine itself is TERMed FIRST -- its trap runs
+# when the transfer under it ends, marks the progress `interrupted` and exits 143 -- then its
+# descendants, and every further engine the same holder starts, until the holder is gone or at
+# its detach.
+argv_c() { local a b; { IFS= read -r -d '' a; IFS= read -r -d '' b; } 2>/dev/null < "/proc/$1/cmdline"; [ "${b:-}" = -c ]; }
+stop_child() {   # <holder pid> <start> <engine|detach> -> "pid start" of the holder's own child
+    local c t id
+    for c in $(pgrep -P "$1" 2>/dev/null); do
+        id=$(proc_pst "$c")
+        [ "${id%% *}" = "$1" ] || continue
+        argv_c "$c" && continue   # `sh -c <cron text>`: forked by the holder, not exec'ed yet
+        t=" $(tr '\0' ' ' < "/proc/$c/cmdline" 2>/dev/null)"
+        case "$3:$t" in
+            engine:*"/snapget.sh "*|engine:*" snapget.sh "*|engine:*"/snapsend.sh "*|engine:*" snapsend.sh "*) ;;
+            detach:*"/zfs-media-gate.sh detach "*|detach:*" zfs-media-gate.sh detach "*) ;;
+            *) continue ;;
+        esac
+        # The same process before and after its command line was read, and the holder still the
+        # claimed one (its children are its own).
+        t=${id#* }
+        same_proc "$c" "$t" && same_proc "$1" "$2" || continue
+        printf '%s %s\n' "$c" "$t"
+        return 0
+    done
+}
+# kids: every descendant ever proved to be this engine's, kept after it is reparented. A process
+# is added only under a proved root (the engine, or a kept one), never under a reused pid.
+stop_scan() {   # uses the caller's eng, es, kids; -> kids, alive
+    local c
+    for c in $(stop_desc "$eng" "$es"; for c in $kids; do stop_desc "${c%%:*}" "${c#*:}"; done); do
+        case " $kids " in *" $c "*) ;; *) kids="$kids $c" ;; esac
+    done
+    alive=""
+    for c in $kids; do same_proc "${c%%:*}" "${c#*:}" && alive="$alive $c"; done
+    same_proc "$eng" "$es" && alive="$alive $eng:$es"
+    return 0
+}
+stop_engine() {   # <engine pid> <start>; rc 0 gone, 1 still there (STOP_LEFT = its processes in D)
+    local eng="$1" es="$2" c p i kids="" alive="" w="${MEDIA_STOP_WAIT:-10}" ew="${MEDIA_STOP_ENGINE_WAIT:-30}"
+    STOP_LEFT=""
+    stop_scan
+    same_proc "$eng" "$es" && kill -TERM "$eng" 2>/dev/null
+    stop_scan   # what it started between the first scan and its TERM
+    for c in $kids; do same_proc "${c%%:*}" "${c#*:}" && kill -TERM "${c%%:*}" 2>/dev/null; done
+    for ((i = 0; i < w; i++)); do stop_scan; [ -n "$alive" ] || return 0; sleep 1; done
+    stop_scan
+    for c in $alive; do
+        p=${c%%:*}; [ "$c" != "$eng:$es" ] || continue
+        if [ "$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null)" = D ]; then STOP_LEFT="$STOP_LEFT $p"
+        else same_proc "$p" "${c#*:}" && kill -KILL "$p" 2>/dev/null; fi
+    done
+    for ((i = 0; i < ew; i++)); do stop_scan; [ -n "$alive" ] || return 0; sleep 1; done
+    return 1
+}
+stop_run() {
+    local pin="${1:-}" h hp hs e n=0 idle=0 iw="${MEDIA_STOP_IDLE:-30}"
+    case "$iw" in *[!0-9]*) iw=30 ;; esac   # not a number: the wait must stay bounded
+    h=$(running_claim)
+    if [ -z "$h" ]; then
+        say "no copy of '$LABEL' is running -- nothing to stop."; emit stop_none; return 1
+    fi
+    hp=${h%% *}; hs=${h#* }; hs=${hs%% *}
+    if [ -n "$pin" ] && [ "$pin" != "$hp $hs" ]; then
+        say "the run of '$LABEL' is not the one assessed (pid ${pin%% *} then, pid $hp now) -- nothing stopped."
+        emit stop_changed; return 5
+    fi
+    h="$hp ${h##* }"
+    e=$(stop_child "$hp" "$hs" engine)
+    if [ -z "$e" ]; then
+        say "the run of '$LABEL' (pid $hp, since $(running_since "$h")) is not copying now (attach, detach or scrub) -- nothing stopped; try again in a minute."
+        emit stop_not_copying; return 3
+    fi
+    say "stopping the copy of '$LABEL': engine pid ${e%% *} (run since $(running_since "$h"))."
+    while [ -n "$e" ] || same_proc "$hp" "$hs"; do
+        if [ -n "$e" ]; then
+            idle=0; n=$((n + 1))
+            if [ "$n" -gt 200 ]; then
+                say "the run of '$LABEL' (pid $hp) keeps starting new copies ($n stopped) -- it is NOT stopped; look at it."
+                emit stop_stuck; return 4
+            fi
+            if ! stop_engine ${e%% *} ${e##* }; then
+                say "the engine of '$LABEL' (pid ${e%% *}) is still there after the stop${STOP_LEFT:+; in the kernel (D), cannot be killed:$STOP_LEFT} -- the medium hangs: check the disk and its cable, then try again."
+                emit stop_stuck; return 4
+            fi
+        else
+            [ -z "$(stop_child "$hp" "$hs" detach)" ] || break   # verified at its detach
+            # No engine, no detach, the holder lives: the next source may still start. That is
+            # no proof of an end (REV-20261130-B01 B2), so a wait that runs out is not rc 0.
+            idle=$((idle + 1))
+            if [ "$idle" -gt "$iw" ]; then
+                same_proc "$hp" "$hs" || break
+                say "the copy that was running is ended ($n), but the run of '$LABEL' (pid $hp) lives on with no copy and no detach after $iw s -- NOT proved stopped: it may start the next copy; look at it, then try again."
+                emit stop_stuck; return 4
+            fi
+            sleep 1
+        fi
+        e=$(stop_child "$hp" "$hs" engine)
+    done
+    say "the copy of '$LABEL' is stopped; its job now detaches the medium. The source snapshot keeps its hold 'zfssnapall_inflight' and the medium its resume point, so the next run continues where this one stopped. To free the snapshot instead (the next run then sends it again): zfs holds -r <source> | grep zfssnapall_inflight, then zfs release zfssnapall_inflight <snapshot>."
+    emit stopped; return 0
+}
 mark_current() { mkdir -p "$STATE_DIR" 2>/dev/null && date '+%s' > "$CURRENT" 2>/dev/null || :; }
+
+# scrub (owner note #29, the GUI button through `zfs-backup.sh scrub-media`): on the
+# imported pool, whoever imported it -- a medium left attached is scrubbed too, which the
+# detach path (ours only) would never reach.
+if [ "$VERB" = scrub ]; then
+    imported || { say "'$POOL' is not imported -- nothing to scrub."; exit 1; }
+    MEDIA_SCRUB_FORCE=1
+    # The identity is pinned (REV-20261129-B02 B1, round 3): `scrub-media` passes the GUID its
+    # attach verified (MEDIA_SCRUB_GUID, required once set); a direct call pins what is there.
+    scrub_pin || { emit scrub_pin_missing; exit 2; }
+    rm -f "$SCRUBREC.tmp."* 2>/dev/null || :
+    _sb=$(date +%s)
+    scrub_window || exit 2
+    _sa=""; _ss=""; read -r _sa _ss _ 2>/dev/null < "$SCRUBREC" || :
+    if [ "${_sa:-0}" -ge "$_sb" ] 2>/dev/null && [ "$_ss" != failed ]; then exit 0; fi
+    exit 2
+fi
 
 if [ "$VERB" = age ]; then
     to_sec() {   # 90m / 36h / 9d / 2w -> seconds; empty on anything else
@@ -365,7 +674,10 @@ if [ "$VERB" = age ]; then
     #   how old is the protection? Counted from the last COMPLETED copy, as when
     #     nothing runs: a copy in progress does not make the medium current. The FIRST
     #     copy has nothing to age from -- it says so, with its progress, not "overdue".
-    _run=$(running_holder)
+    # One read of the claim: the stall below is measured on this holder, and the automatic
+    # stop is pinned to it ("pid start"), not to whatever holds the medium a moment later.
+    _claim=$(running_claim); _run=""; _pin=""
+    if [ -n "$_claim" ]; then _run="${_claim%% *} ${_claim##* }"; _pin="${_claim% *}"; fi
     if [ -n "$_run" ]; then
         _now=$(date +%s); _rs=${_run#* }; _ra=$(( _now - _rs ))
         _rtxt="a copy is running since $(running_since "$_run") ($(( _ra / 86400 ))d$(( (_ra % 86400) / 3600 ))h, pid ${_run%% *})"
@@ -399,10 +711,15 @@ if [ "$VERB" = age ]; then
         # 2>/dev/null BEFORE the input redirection: redirections apply left to right, so the
         # other order printed "weekly-rotate.flow: No such file or directory" into cron.log on
         # the first run after an update (a third firm's pve1, 2026-11-25).
+        # The record is keyed by the holder's full identity, "pid:start" (Reviewer on #1408): a
+        # new run that reuses a PID and shows the same progress signature must not inherit the
+        # old run's stall clock -- and its automatic stop. An old-format record (pid alone) never
+        # matches, so it restarts the clock once.
+        _fid="${_pin/ /:}"
         read -r _fp _ft _fs 2>/dev/null < "$_ff" || :
-        if [ "$_fp" != "${_run%% *}" ] || [ "$_fs" != "$_sig" ] || ! [ "${_ft:-x}" -gt 0 ] 2>/dev/null; then
+        if [ "$_fp" != "$_fid" ] || [ "$_fs" != "$_sig" ] || ! [ "${_ft:-x}" -gt 0 ] 2>/dev/null; then
             _ft=$_now
-            { mkdir -p "$STATE_DIR" && printf '%s %s %s\n' "${_run%% *}" "$_now" "$_sig" > "$_ff"; } 2>/dev/null || :
+            { mkdir -p "$STATE_DIR" && printf '%s %s %s\n' "$_fid" "$_now" "$_sig" > "$_ff"; } 2>/dev/null || :
         fi
         _st=$(( _now - _ft ))
         # No record visible (another account's progress dir, a run still listing its
@@ -410,7 +727,18 @@ if [ "$VERB" = age ]; then
         if [ -z "$_recs" ]; then _st=0; _ptxt=", progress not visible here"; fi
         if [ "$_st" -ge "${ZFS_STALL_CRIT:-21600}" ] || [ "$_st" -ge "${ZFS_STALL_WARN:-3600}" ]; then
             if [ "$_st" -ge "${ZFS_STALL_CRIT:-21600}" ]; then _v=CRITICAL; _rc=2; else _v=WARNING; _rc=1; fi
-            echo "$_v replica=$LABEL pool=$POOL -- STALLED: $_rtxt, but no bytes written for $(( _st / 3600 ))h$(( (_st % 3600) / 60 ))m$_ptxt; later runs are skipped behind it (warn=$AGE_WARN crit=$AGE_CRIT)"
+            # #46b (owner 2026-11-29): at CRITICAL the monitor stops the copy by itself and
+            # says so in the same line, so the [ALERT] tells what was done. ZFS_STALL_STOP=0
+            # leaves it running, as before.
+            _stxt="later runs are skipped behind it"
+            if [ "$_v" = CRITICAL ] && [ "${ZFS_STALL_STOP:-1}" != 0 ]; then
+                _so=$(QUIET=0 stop_run "$_pin" 2>&1); _sr=$?
+                case "$_sr" in
+                    0) _stxt="STOPPED automatically (ZFS_STALL_STOP=0 turns this off); the next run resumes it" ;;
+                    *) _stxt="the automatic stop failed (rc $_sr): $(printf '%s\n' "$_so" | tail -n 1 | sed 's/^[0-9: -]* - //')" ;;
+                esac
+            fi
+            echo "$_v replica=$LABEL pool=$POOL -- STALLED: $_rtxt, but no bytes written for $(( _st / 3600 ))h$(( (_st % 3600) / 60 ))m$_ptxt; $_stxt (warn=$AGE_WARN crit=$AGE_CRIT)"
             exit "$_rc"
         fi
         if [ -z "$_at" ]; then
@@ -434,7 +762,33 @@ if [ "$VERB" = age ]; then
     if [ "$_age" -ge "$_c" ]; then _v=CRITICAL; _rc=2
     elif [ "$_age" -ge "$_w" ]; then _v=WARNING; _rc=1
     else _v=OK; _rc=0; fi
-    echo "$_v replica=$LABEL pool=$POOL last_current=$_when age=${_d}d${_h}h (warn=$AGE_WARN crit=$AGE_CRIT)"
+    # THE LAST SCRUB (owner note #29): what the detach wrote. Errors found, or a pool not
+    # ONLINE after its scrub, are a WARNING -- the existing [WARNING] path of this monitor.
+    _stxt=""
+    if [ -f "$SCRUBREC" ]; then
+        _sa=""; _ss=""; _se=""; _sh=""
+        read -r _sa _ss _se _sh 2>/dev/null < "$SCRUBREC" || :
+        _swhen=$(date -d "@${_sa:-0}" '+%Y-%m-%d' 2>/dev/null || echo "?")
+        _stxt=" scrub=$_swhen:${_ss:-?}"
+        [ "$_ss" = done ] && _stxt="$_stxt errors=${_se:-?} health=${_sh:-?}"
+        if [ "$_ss" = done ] && { [ "${_se:-0}" != 0 ] || [ "${_sh:-ONLINE}" != ONLINE ]; }; then
+            _stxt="$_stxt -- THE LAST SCRUB FOUND A PROBLEM: run 'zpool status -v $POOL' with the disk attached"
+            [ "$_rc" -eq 0 ] && { _v=WARNING; _rc=1; }
+        elif [ "$_ss" = failed ]; then
+            # A scrub that could not start, be paused or report is a failure too (owner:
+            # "błąd = [WARNING]"); the detach said why in the job's log.
+            _stxt="$_stxt -- THE LAST SCRUB COULD NOT RUN OR REPORT: see the replica job's log"
+            [ "$_rc" -eq 0 ] && { _v=WARNING; _rc=1; }
+        fi
+    fi
+    # THE LAST EXPORT (REV-20261129-B02 B3): a detach that could not, or would not, export
+    # leaves this record; while the pool is still imported the disk must not be unplugged.
+    if [ -f "$EXPORTREC" ] && imported; then
+        _ea=""; _es=""; read -r _ea _es 2>/dev/null < "$EXPORTREC" || :
+        _stxt="$_stxt -- THE LAST EXPORT ${_es:-failed} ($(date -d "@${_ea:-0}" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '?')): DO NOT UNPLUG THE DISK; export it by hand (zpool export $POOL)"
+        [ "$_rc" -eq 0 ] && { _v=WARNING; _rc=1; }
+    fi
+    echo "$_v replica=$LABEL pool=$POOL last_current=$_when age=${_d}d${_h}h$_stxt (warn=$AGE_WARN crit=$AGE_CRIT)"
     exit "$_rc"
 fi
 
@@ -522,6 +876,18 @@ running)
     [ -n "$h" ] || exit 1
     say "a copy of '$LABEL' is running since $(running_since "$h") (pid ${h%% *})."
     exit 0
+    ;;
+
+stop)
+    # --expect PID:START stops only that run (what the automatic stop does); without it, the
+    # manual stop takes whatever copy holds the medium now. A pin that is given but is not two
+    # numbers (an empty variable in a script) is refused, never an unpinned stop.
+    if [ -n "${STOP_PIN_SET:-}" ]; then
+        case "${STOP_PIN%% *}|${STOP_PIN#* }" in
+            *[!0-9\|]*|\|*|*\||"${STOP_PIN}|${STOP_PIN}") say "REFUSING: --expect needs PID:START (two numbers) -- nothing stopped."; emit stop_bad_pin; exit 2 ;;
+        esac
+    fi
+    stop_run "${STOP_PIN:-}"; exit $?
     ;;
 
 forget)
@@ -777,10 +1143,41 @@ EOF
         fi
     fi
 
-    if imported && [ -n "$ALLOWED_GUIDS" ] && ! guid_ok "$(pool_guid)"; then
-        say "REFUSING: '$POOL' is imported, but its guid ($(pool_guid)) is not one of the disks of '$LABEL' (guids $ALLOWED_GUIDS). Not using it and not exporting it -- it is not this replica's disk."
-        emit foreign_medium; exit 2
+    # REV-20261129-B02 round 3 B1: the GUID checked here is the one carried to the pin. It is
+    # read ONCE; check_dataset and media_preflight run in between, and attach_pin_ok below
+    # refuses if the pool under the name is not that disk any more.
+    _ag0=""
+    if imported; then
+        _ag0="$(pool_guid)"
+        if [ -n "$ALLOWED_GUIDS" ] && { [ -z "$_ag0" ] || ! guid_ok "$_ag0"; }; then
+            say "REFUSING: '$POOL' is imported, but its guid (${_ag0:-unreadable}) is not one of the disks of '$LABEL' (guids $ALLOWED_GUIDS). Not using it and not exporting it -- it is not this replica's disk."
+            emit foreign_medium; exit 2
+        fi
     fi
+    # attach_pin_ok <guid accepted earlier>: the pool under the name is still that disk (a
+    # number, the same, allowed). rc 1 = it changed or cannot be read: the caller refuses.
+    attach_pin_ok() {
+        local _now; _now="$(pool_guid)"
+        case "$1" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$_now" = "$1" ] && guid_ok "$1"
+    }
+    attach_pin_refuse() {   # <accepted guid> <ours|theirs|new>
+        say "REFUSING: '$POOL' is not the disk this attach accepted any more (accepted guid ${1:-none}, now $(pool_guid | sed 's/^$/unreadable/')). Nothing is copied or scrubbed, nothing is exported; $( [ "$2" = theirs ] && echo "it is left as it is" || echo "the ownership marker is kept" ). DO NOT UNPLUG until a human has looked at it."
+        emit attach_identity_changed; exit 2
+    }
+    # attach_put_back <guid this run imported>: the ONLY export attach makes (round 5 B1). The
+    # pool under the name must be that disk, read and compared just before the export; another
+    # or an unreadable one is never exported -- it may be somebody else's. rc 0 exported, 1 the
+    # export failed, 2 the identity is not proved. Both failures leave the export record, so the
+    # age monitor keeps saying DO NOT UNPLUG while the pool is imported.
+    attach_put_back() {
+        if ! attach_pin_ok "$1"; then
+            say "NOT exporting '$POOL': the disk under that name (guid $(pool_guid | sed 's/^$/unreadable/')) is not the one this run imported (${1:-unknown}). DO NOT UNPLUG until a human has looked at it."
+            export_record refused; return 2
+        fi
+        bounded_export >/dev/null 2>&1 && return 0
+        export_record failed; return 1
+    }
     # REV-20261112-194 F3: THE SAME PREFLIGHT IN EVERY STATE. A pool imported before
     # this run -- our own interrupted run, or an operator's import -- used to return
     # 0 before the lineage and capacity checks below, so a first copy too big for the
@@ -794,9 +1191,12 @@ EOF
             say "'$POOL' was imported before this run by somebody else, so it is left imported, as it was found."
             return 0
         fi
-        if bounded_export >/dev/null 2>&1; then
+        # The disk is the marker's: 'new' wrote it from the GUID read after the import, 'ours'
+        # was matched to it by marker_is_ours.
+        attach_put_back "$(sed -n 's/^guid=//p' "$OURS" 2>/dev/null | head -n 1)"; local _pb=$?
+        if [ "$_pb" -eq 0 ]; then
             rm -f "$OURS" 2>/dev/null || :
-        else
+        elif [ "$_pb" -eq 1 ]; then
             say "DO NOT UNPLUG '$POOL': the refusal above stands, but exporting the pool afterwards did not succeed, so it is STILL IMPORTED. The ownership marker is kept so this run's detach can export it; pulling the disk now can hang this host."
         fi
     }
@@ -914,6 +1314,9 @@ EOF
                 mkdir -p "$STATE_DIR" 2>/dev/null && date '+%Y-%m-%d %H:%M:%S' > "$SEEN" 2>/dev/null || :
                 media_preflight ours
                 say "medium '$POOL' for '$LABEL' is already imported AND carries this package's ownership marker -- a previous run was interrupted before it could export. Keeping ownership; this run will export it when it is done."
+                _mg="$(sed -n 's/^guid=//p' "$OURS" 2>/dev/null | head -n 1)"   # the marker's GUID, which marker_is_ours matched
+                [ "$_mg" = "$_ag0" ] && attach_pin_ok "$_mg" || attach_pin_refuse "$_mg" ours
+                publish_guid "$_mg"
                 emit present_ours_resumed; exit 0 ;;
             2)  # A marker exists and we cannot match it to the pool in the slot.
                 say "REFUSING: '$LABEL' still holds an ownership marker for '$POOL', but this run cannot match it to the pool that is imported now (marker guid: $(sed -n 's/^guid=//p' "$OURS" 2>/dev/null | head -1 | sed 's/^$/none/'); pool guid: $(pool_guid | sed 's/^$/unreadable/')). Exporting could hit the wrong disk and clearing the marker would discard the only record that an export is still owed. A human is needed."
@@ -924,6 +1327,8 @@ EOF
         mkdir -p "$STATE_DIR" 2>/dev/null && date '+%Y-%m-%d %H:%M:%S' > "$SEEN" 2>/dev/null || :
         media_preflight theirs
         say "medium '$POOL' for '$LABEL' was ALREADY imported -- using it, and detach will leave it as it found it."
+        attach_pin_ok "$_ag0" || attach_pin_refuse "$_ag0" theirs
+        publish_guid "$_ag0"
         emit present_not_ours; exit 0
     fi
 
@@ -941,10 +1346,28 @@ EOF
         emit skipped_absent; exit 1
     fi
 
+    # Who is under the name, read ONCE right after the import: the marker, the published pin and
+    # every export below are tied to this GUID. Bound to the import (round 3 B1): allowed,
+    # readable, and the id the disk was imported by when there was one. Otherwise the pool under
+    # the name is not proved to be ours, so it is NOT exported (round 5 B1: the export by name
+    # would put away somebody else's disk). The id that was imported is recorded as the export
+    # owed (marker + record); a human decides.
+    _ag="$(pool_guid)"
+    case "$_ag" in ''|*[!0-9]*) _ag_bad=1 ;; *) _ag_bad="" ;; esac
+    if [ -n "$_ag_bad" ] || ! guid_ok "$_ag" || { [ -n "$IMPORT_ID" ] && [ "$_ag" != "$IMPORT_ID" ]; }; then
+        say "REFUSING: the pool imported as '$POOL' has guid ${_ag:-unreadable}, not the disk selected for '$LABEL' (${IMPORT_ID:-${ALLOWED_GUIDS:-any}}). It is NOT exported: it may be another disk. DO NOT UNPLUG until a human has looked at it (zpool list -o name,guid)."
+        if [ -n "$IMPORT_ID" ]; then
+            { mkdir -p "$STATE_DIR" && printf 'pool=%s\nguid=%s\n' "$POOL" "$IMPORT_ID" > "$OURS"; } 2>/dev/null \
+                || say "and the marker of the import (guid $IMPORT_ID) could not be written to $STATE_DIR."
+        fi
+        export_record refused
+        emit attach_identity_changed; exit 2
+    fi
     if ! check_dataset; then
         # We imported it and cannot use it. Put it back the way we found it
         # rather than leaving a pool imported that nobody asked for.
-        bounded_export || say "and '$POOL' could NOT be exported again -- it is imported and unusable; look at it before pulling the disk."
+        attach_put_back "$_ag"
+        [ $? -ne 1 ] || say "and '$POOL' could NOT be exported again -- it is imported and unusable; DO NOT UNPLUG; look at it before pulling the disk."
         exit 2
     fi
     # RECORDING THAT WE IMPORTED IT IS NOT BEST-EFFORT.
@@ -961,9 +1384,10 @@ EOF
     # machine back the way it found it.
     if ! mkdir -p "$STATE_DIR" 2>/dev/null || ! printf 'pool=%s
 guid=%s
-' "$POOL" "$(pool_guid)" > "$OURS" 2>/dev/null; then
+' "$POOL" "$_ag" > "$OURS" 2>/dev/null; then
         say "could not record that this run imported '$POOL' (state dir: $STATE_DIR). Without that marker nothing would ever export it again, so this run will not proceed as if it had one."
-        if bounded_export; then
+        attach_put_back "$_ag"; _pb=$?
+        if [ "$_pb" -eq 0 ]; then
             say "'$POOL' was exported again -- the machine is as it was before this run, and nothing was transferred."
             emit import_unrecorded
         else
@@ -972,6 +1396,8 @@ guid=%s
         fi
         exit 2
     fi
+    # This run imported the medium, so whatever export a record said was owed has happened.
+    rm -f "$EXPORTREC" 2>/dev/null || :
     date '+%Y-%m-%d %H:%M:%S' > "$SEEN" 2>/dev/null || :
 
     # failmode ON A DISK THAT LEAVES THE BUILDING.
@@ -1001,7 +1427,9 @@ guid=%s
 
     media_preflight new
 
+    attach_pin_ok "$_ag" || attach_pin_refuse "$_ag" new
     say "imported '$POOL' for '$LABEL' -- this run will export it again when it is done."
+    publish_guid "$_ag"
     emit imported; exit 0
     ;;
 
@@ -1027,6 +1455,7 @@ detach)
         case "${_p:-x}/${_s:-x}/${_t:-x}/${_x}" in *[!0-9/]*|*[0-9])
             if imported; then
                 say "$RUNNING is not a readable run record -- cannot tell which run holds '$POOL', so it is NOT exported. DO NOT UNPLUG: the pool is still imported. Check that no copy is running, remove $RUNNING, then run detach again."
+                export_record failed   # B3: the age monitor keeps saying DO NOT UNPLUG
             else
                 say "$RUNNING is not a readable run record -- '$POOL' is not imported; nothing was done."
             fi
@@ -1097,7 +1526,7 @@ detach)
             say "leaving '$POOL' imported: this run did not import it, so putting it away is not this run's call."
             emit left_alone; exit 0 ;;
         2)  say "REFUSING to export '$POOL': this package holds an ownership marker that does not match the pool currently imported under that name (marker guid: $(sed -n 's/^guid=//p' "$OURS" 2>/dev/null | head -1 | sed 's/^$/none/'); pool guid: $(pool_guid | sed 's/^$/unreadable/')). Exporting would hit a disk this run never imported, and clearing the marker would discard the record that an export is still owed elsewhere. A human is needed."
-            emit export_refused_ambiguous; exit 2 ;;
+            export_record refused; emit export_refused_ambiguous; exit 2 ;;
     esac
     # THE ONE FAILURE THAT MUST BE LOUD. An un-exported pool on a disk somebody
     # is about to unplug is how a replica gets corrupted, and this is the last
@@ -1126,12 +1555,36 @@ detach)
         fi
     fi
 
+    # The scrub window (owner note #29): only after a good copy, only on the path that exports
+    # (this run imported the pool and owns it). A failed run exports at once, as before.
+    # The identity proved by marker_is_ours above is pinned for the scrub and checked again
+    # after it (REV-20261129-B02 B1): another medium under the same name in the meantime is
+    # neither paused nor exported, and our marker stays as the record of the export owed.
+    if [ "$ENGINE_RC" = 0 ]; then
+        scrub_pin || { export_record refused; emit export_refused_identity; exit 2; }
+        scrub_window; _swrc=$?
+        marker_is_ours; _own=$?
+        if [ "$_swrc" -ne 0 ] || [ "$_own" -ne 0 ]; then
+            say "REFUSING to export '$POOL': the pool under that name is not the medium this run imported and scrubbed (guid $SCRUB_GUID, now $(pool_guid | sed 's/^$/unreadable/')). The ownership marker is kept. A human is needed."
+            export_record refused; emit export_refused_identity; exit 2
+        fi
+    fi
+    # The scrub-media button (B1): the GUID it read after its own attach must still be there.
+    # Round 3: a pin that is set is required -- empty or malformed is refused like a mismatch.
+    if [ "${MEDIA_SCRUB_GUID+set}" = set ]; then
+        scrub_pin || { export_record refused; emit export_refused_identity; exit 2; }
+        if ! same_medium; then
+            say "REFUSING to export '$POOL': it is not the medium scrub-media attached (guid $MEDIA_SCRUB_GUID, now $(pool_guid | sed 's/^$/unreadable/')). The ownership marker is kept."
+            export_record refused; emit export_refused_identity; exit 2
+        fi
+    fi
     bounded_export; _erc=$?
     if [ "$_erc" -eq 0 ]; then
-        rm -f "$OURS" 2>/dev/null || :
+        rm -f "$OURS" "$EXPORTREC" 2>/dev/null || :
         say "exported '$POOL' -- the disk can be unplugged."
         emit exported; exit 0
     fi
+    export_record failed
     if [ "$_erc" -eq 124 ]; then
         say "WARNING: exporting '$POOL' did not finish within ${MEDIA_EXPORT_TIMEOUT}s and was abandoned. DO NOT UNPLUG THE DISK. This is what a medium pulled DURING a run looks like: ZFS is waiting for a device that is not coming back, and with failmode=wait that wait has no end. The pool is still imported. Reconnect the disk if it was removed, then export manually; if the export itself is stuck in uninterruptible sleep, only a reboot clears it."
         emit export_timeout; exit 2

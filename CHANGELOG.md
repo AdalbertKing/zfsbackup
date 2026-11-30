@@ -4,7 +4,60 @@ Every release of this repository is one commit; its message and the `RELEASE-OF`
 development revision it was built from. Releases between tagged versions are listed here only
 when they change how the tool is used.
 
-## [Unreleased]
+## [1.0.36] — 2026-11-30
+
+- **Restore from a disk** (owner note #32). A container without its own snapshot names the datasets
+  below it instead of "no snapshots". A key file that does not exist here is said at once, not tried
+  as a key (except on a passphrase medium). The time sent for an older restore point lies at most 15 minutes after the chosen
+  snapshot, so the plan no longer names a time close to the next one. On a medium with a hex key an
+  answer that is neither a file nor 64 hex digits is not tried, and the answer is not logged.
+- **Replica history** (owner note #41). The documentation says that a replica's first copy starts at
+  the newest snapshot and `--history` decides what later runs bring; the replica's card names the
+  snapshots in between.
+- **Lab scenario for a slow medium** (owner note #48): `test/slowmedium/run.sh`.
+
+- **The automatic stop is pinned to the stalled run.** The medium monitor stops only the run it
+  measured (its PID and start time); if another run holds the medium by then, nothing is
+  stopped (rc 5). Every process is checked by its start time just before a signal, so a
+  reused PID is not signalled. `zfs-media-gate.sh stop … --expect PID:START` is the pinned
+  form; the GUI's "Przerwij bieg" and `stop-replica` stay unpinned. The stall clock is kept
+  per run (PID and start time), so a new run with a reused PID starts its own clock; the
+  first check after the update restarts every clock once.
+- **Stopping a hung replica copy** (owner note #46b). `zfs-backup.sh stop-replica NAME --yes`
+  sends TERM to the engine and every process under it (`zfs send`, `zfs recv`) and KILL after 10 s,
+  and stops the further sources and datasets of the run too. The job then detaches the
+  medium. In the GUI it is "Przerwij bieg" in the replica's edit window. The medium monitor
+  does the same by itself at CRITICAL: 6 h with no bytes written, and the alarm line says so.
+  `ZFS_STALL_STOP=0` turns that off. The source snapshot keeps its in-flight hold and the
+  medium its resume point, so the next run continues where the copy stopped. A process stuck
+  in the kernel (D) cannot be killed: the verb says the disk hangs and ends rc 4.
+  It also ends rc 4 ("NOT proved stopped") when the run neither ends nor reaches its detach
+  within 30 s after the stop.
+
+- **Scrub of a removable replica medium.**
+  - **By itself:** after a good copy, the medium gate scrubs the disk before the export when
+    the disk's own last scrub is at least 30 days old. It also scrubs when there was none,
+    when the last scrub was paused, after a finished resilver, or when its date cannot be read.
+  - **Same disk only:** the disk's GUID is checked again after the wait. Another disk under
+    the same pool name is neither paused nor exported; the medium monitor warns DO NOT UNPLUG.
+  - **Time limit:** the export waits at most 60 minutes. Then the scrub is paused and the
+    next good copy of that disk resumes it.
+  - **Errors:** errors found, a pool not ONLINE after the scrub, or a scrub that could not
+    run make the medium monitor say WARNING, which reaches the mail as [WARNING].
+  - **On demand:** `zfs-backup.sh scrub-media NAME --yes`, or "Check the disk now" in the
+    replica's edit window. It scrubs to the end; the GUI starts it in the background, a CLI run stays in the foreground. Its log
+    (a new `<NAME>.scrub-media.<run>.log` per run in the medium state directory, made before the run starts) ends "SAFE TO UNPLUG" only when this run
+    exported the disk; every other END line ends "DO NOT UNPLUG THE DISK.".
+  - **Export failed:** while a disk the gate could not export is still imported, the medium
+    monitor says WARNING "DO NOT UNPLUG THE DISK", also when the copy itself is current.
+  - **Settings:** `MEDIA_SCRUB_DAYS` (0 = off) and `MEDIA_SCRUB_WAIT` in the environment.
+- **Vacuum replica** (`vacuum = <family>:<N> ...` on a passive replica; `add-replica --passive
+  --vacuum='automated_hourly:48 automated_daily:30'`; in the replica wizard the fourth answer of
+  "What should be on the replica's disk?"). For a host with a small rpool and a short retention:
+  the copy runs without the mirror, so what the source destroys stays on the disk. After each good
+  copy the disk keeps the N newest of each named family. Families not listed are never pruned.
+  The history on the disk starts at the first copy. The job must run more often than the source's
+  shortest retention window, or those snapshots never reach the disk.
 
 ## [1.0.35] — 2026-11-28
 
