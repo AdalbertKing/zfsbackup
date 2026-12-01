@@ -6,6 +6,29 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.38] — 2026-12-01
+
+- **Daily report: a copy nobody measured reads `?`, not `0B`.** Until the engine's records cover the
+  window (the week after an update, a new job) the figure comes from the target's snapshots. With the
+  medium's pool away, with only older snapshots on a passive copy, or with a remote end there is nothing
+  to read: the row says `?`, the rate `-`, and the mail's total says `co najmniej` (at least).
+- **Daily report: a run over the log rotation keeps its duration.** The rotated log is read before the
+  live one, so a run begun before the rotation at midnight no longer reads `-`.
+- **Daily report and F2: a run longer than a day keeps its days** (#65): `4d11h53m`, not `11h53m`.
+- **Daily report: a first copy still running is said so** (#6): "trwa od ..." instead of "0 biegów, aktualne".
+- **Daily report: "ostatni błąd" names the failure a job has recovered from** (#68), with its date.
+- **Alert "brak świeżej migawki"** (#66): when the guest's pvesr replica lands on this node, the mail names
+  the pvesr job and says when it is disabled.
+- **`-e -R -m <family>`: a dataset without that family is reported** (both engines). It was skipped with
+  rc 0 and no word; now the end of the run names it (`NOT COPIED: ...`), as it already did under `-E`.
+  Silent as before: no snapshots at all, only Proxmox's own, excluded by `-X`, a failed run. rc unchanged.
+- **A job that covers a dataset without its children no longer logs WARNING each run**: under `zfs-job.sh`
+  the line is a note. A run by hand still warns.
+- **GUI (F2 and the statistics, `job-stats`): rotated logs are read too**, as the daily report does. After
+  the monthly rotation the window held only the hours since.
+- **`set-datasets` on a local relation**: when `zfs allow` fails on a later dataset, the message names the
+  datasets already granted instead of "NOTHING was changed".
+
 ## [1.0.37] — 2026-11-30
 
 - **Vacuum replica: its own retention, three variants.** The wizard and the replica's edit offer

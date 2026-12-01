@@ -214,7 +214,8 @@ pulę, zwykle na dysk, który się wypina. Każdy przebieg jest objęty klamrą 
   Device: Device managed zones” (sprawdzane z `-d sat` także przez mostek USB). Na takim dysku 2,5" przez
   USB zmierzono 2,5-4 MB/s przy długiej kopii, więc pierwsza kopia 800 GB trwa około 3 dni; dysk CMR tego
   unika. Mostek USB tego dysku (0480:b301) oferuje tylko transport Bulk-Only (bez UAS), więc `usb-storage`
-  nie jest wyborem hosta. Świeżo sformatowany dysk jest sprawdzany, zanim zostanie uznany za
+  nie jest wyborem hosta i żadne ustawienie nie przełączy go na UAS. Na pełne kopie wybierz dysk 3,5" CMR
+  w obudowie z własnym zasilaczem. Świeżo sformatowany dysk jest sprawdzany, zanim zostanie uznany za
   gotowy: czeka, aż zwykłe `zpool import` wylistuje nową pulę, a w przeciwnym razie odmawia.
 - **Zatrzymana kopia nadal odkłada dysk.** Linia crona uruchamia `detach` bramy także wtedy, gdy
   zabito całą grupę procesów zadania (TERM/INT/HUP).
@@ -601,7 +602,9 @@ przebiegu, z `zfs send -v -P`; brak pola, gdy nic nie zmierzono) i `job` (zadani
 przez `zfs-job.sh`). „Dopisane” w raporcie dziennym, `job-stats --runs` (`xfers`) i historia
 Przebiegów F2 liczą z nich każde zadanie i przebieg; bez nich wracają do `written` migawek celu
 utworzonych w oknie. Raport bierze rekordy zadania dopiero, gdy pokrywają całe okno (jest rekord
-starszy niż jego początek), więc tydzień po aktualizacji nie jest liczony z jednego dnia rekordów. Rekordy `delsnaps.sh` niosą zamiast tego
+starszy niż jego początek), więc tydzień po aktualizacji nie jest liczony z jednego dnia rekordów.
+Kopia, której nie da się tak zmierzyć (nie ma puli nośnika, pasywna kopia z samymi starszymi
+migawkami, zdalny koniec), ma w raporcie `?`, nigdy `0B`. Rekordy `delsnaps.sh` niosą zamiast tego
 `pattern`/`deleted`/`kept`, bo robi prune, a nie transfer. `status` to `success`, błąd albo
 odrębny niesukces, jak `skipped_paused` (relacja jest spauzowana), `skipped_lock` lub
 `snapshot_only`, dzięki czemu pominięty przebieg nigdy nie zostanie odczytany jako świeży backup.
@@ -647,7 +650,7 @@ Usage: snapsend.sh [options] DATASETS [REMOTE]
 | Flaga | Znaczenie |
 |---|---|
 | `-m <KOMUNIKAT>` | Prefiks nazwy nowej migawki. Pominięcie jest dozwolone, ale ostrzegane, patrz niżej |
-| `-e` | Użyj istniejącej najnowszej migawki zamiast tworzyć nową. Wskazany dataset bez migawek kończy przebieg błędem. Przy `-R` element bez migawek jest pomijany; gdy w całym poddrzewie nie ma żadnej migawki, przebieg zapisuje w logu „nothing to copy” i kończy się rc 0, a gdy migawki są, ale żadnej nie da się przejąć (inna rodzina, wszystkie wykluczone przez `-E`), przebieg kończy się błędem. Rodziny zarezerwowane przez Proxmoxa (`__replicate_`, `vzdump`, `__migration__`) nigdy nie są przyjmowane za najnowszą/bazę pod `-e`, z `-E` i bez; `-m` nazywające jedną z nich (`-e -m __replicate_`) wyłącza to dla tej rodziny. Dataset mający tylko migawki zarezerwowane odmawia („Every source snapshot on '<dataset>' matches an -E exclusion”), a pod `-R` jest pomijany jako rusztowanie. Element, który ma inne migawki, ale wszystkie wykluczone przez `-E`, też jest pomijany, lecz koniec przebiegu go wymienia (`NOT COPIED: <dataset> -- ...`, rc zostaje 0), a `zfs-job.sh` wpisuje WARNING „datasets not copied” do raportu dziennego; daj mu migawkę kopiowanej rodziny albo wyklucz go przez `-X` |
+| `-e` | Użyj istniejącej najnowszej migawki zamiast tworzyć nową. Wskazany dataset bez migawek kończy przebieg błędem. Przy `-R` element bez migawek jest pomijany; gdy w całym poddrzewie nie ma żadnej migawki, przebieg zapisuje w logu „nothing to copy” i kończy się rc 0, a gdy migawki są, ale żadnej nie da się przejąć (inna rodzina, wszystkie wykluczone przez `-E`), przebieg kończy się błędem. Rodziny zarezerwowane przez Proxmoxa (`__replicate_`, `vzdump`, `__migration__`) nigdy nie są przyjmowane za najnowszą/bazę pod `-e`, z `-E` i bez; `-m` nazywające jedną z nich (`-e -m __replicate_`) wyłącza to dla tej rodziny. Dataset mający tylko migawki zarezerwowane odmawia („Every source snapshot on '<dataset>' matches an -E exclusion”), a pod `-R` jest pomijany jako rusztowanie. Element, który ma inne migawki, ale wszystkie wykluczone przez `-E` albo żadnej z rodziny `-m`, też jest pomijany, lecz koniec przebiegu go wymienia (`NOT COPIED: <dataset> -- ...`, rc zostaje 0), a `zfs-job.sh` wpisuje WARNING „datasets not copied” do raportu dziennego; daj mu migawkę kopiowanej rodziny albo wyklucz go przez `-X` |
 | `-E <PREFIKS>` | Z `-e`: nigdy nie przyjmuj za najnowszą/bazę migawki, której nazwa zaczyna się od PREFIKS, nawet gdy jest nowsza (wygrywa najnowsza niewykluczona). Powtarzalne. Do biernego podbierania migawek obcego systemu. Przy strumieniu niosącym potomków (`-r`, pierwsza kopia przy `-H`) wykluczone migawki są szukane w całym poddrzewie; gdy pierwszego strumienia nie da się zacząć bez wykluczonej migawki, nic nie jest wysyłane, a log mówi dlaczego. Wewnątrz przyrostu wykluczona migawka leżąca między bazą a najnowszą też nie jest niesiona: silniki wysyłają wtedy te same dane jako łańcuch kroków `-i` przez migawki niewykluczone (migawki skopiowane wcześniej nie są usuwane). PREFIKS to nazwa rodziny migawek: tylko litery, cyfry i `_ . : -` |
 | `-t` | Drugi argument to DOKŁADNY dataset do zapisu, a nie baza, pod którą dopisuje się nazwę źródła. Używane przez odzysk, gdzie kopia musi wrócić na swoją oryginalną ścieżkę. Odmowa przy kilku datasetach, bez bazy i z `-R` |
 | `-z` / `-Z` | Kompresuj strumień zstd (`-Z` to synonim `-z`). Domyślnie włączone wobec zdalnego celu |

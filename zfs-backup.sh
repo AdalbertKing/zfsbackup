@@ -17525,9 +17525,11 @@ cmd_set_datasets() {
         rux_root_ssh "$host" "$port" "cd '$SOURCE_REPO_DIR' && ./deploy.sh --commit-scope='$label'" \
             || die "set-datasets: the source did NOT commit the new scope; its scope FILE is already written, so re-running this same command retries. This host's config is unchanged."
     elif [ -n "${LOCAL_USER:-}" ] && [ "${#added[@]}" -gt 0 ]; then
+        local granted=""
         for ds in "${added[@]}"; do
             zfs allow -u "$LOCAL_USER" "$ZFS_PERMS_LOCAL_RECEIVE" -- "$ds" \
-                || die "set-datasets: zfs allow on '$ds' for '$LOCAL_USER' failed -- NOTHING was changed"
+                || die "set-datasets: zfs allow on '$ds' for '$LOCAL_USER' failed -- $([ -n "$granted" ] && echo "the config and the cron are unchanged, but '$LOCAL_USER' already got its permissions on:$granted" || echo "NOTHING was changed")"
+            granted="$granted $ds"
         done
     fi
 
@@ -18466,6 +18468,31 @@ job_live_args() {
     done
     return 0
 }
+# cron_logs_since <YYYY-MM-DD> <live log>... -> the readable logs that can hold a run since that
+# day, per account oldest first. Rotated ones too, as alert-digest.sh does (logrotate is monthly:
+# on the 1st the live log holds almost nothing). Chosen by mtime: written last before the day =
+# no run inside; the first such one ends the walk.
+cron_logs_since() {
+    local day="$1" cl acc i hit rot out=""
+    shift
+    for cl in "$@"; do
+        [ -r "$cl" ] || continue
+        acc="$cl"; i=1
+        while [ "$i" -le 26 ]; do
+            hit=0
+            for rot in "$cl.$i" "$cl.$i.gz"; do
+                [ -r "$rot" ] || continue
+                hit=1
+                if [ -n "$(find "$rot" -newermt "$day" 2>/dev/null)" ]; then acc="$rot $acc"; else hit=2; fi
+            done
+            [ "$hit" = 1 ] || break
+            i=$((i + 1))
+        done
+        out="$out $acc"
+    done
+    printf '%s' "${out# }"
+}
+
 cmd_job_stats() {
     local as_json=0 days="${ZFS_DIGEST_DAYS:-7}" a vol_cache=0 runs_h=0
     for a in "$@"; do
@@ -18486,12 +18513,7 @@ cmd_job_stats() {
     [ -n "$dstart" ] || dstart=$(date '+%Y-%m-%d')
     since_ep=$(date -d "$dstart 00:00:00" +%s 2>/dev/null || echo 0)
     local logs="${ZFS_CRON_LOGS:-}" _cl
-    if [ -z "$logs" ]; then
-        for _cl in /root/scripts/cron.log /home/*/cron.log; do
-            [ -r "$_cl" ] || continue
-            logs="$logs $_cl"
-        done
-    fi
+    [ -n "$logs" ] || logs="$(cron_logs_since "$dstart" /root/scripts/cron.log /home/*/cron.log)"
     local run_rows="" ds_rows="" ev_rows="" rl_rows="" rs_snaps="" snap_raw="" snap_got=0
     # ONE `zfs list` of every snapshot (name, written, creation) feeds both the runs'
     # bytes (--runs) and the volume sums below. It was two full listings, ~5 s each on
@@ -18532,7 +18554,14 @@ cmd_job_stats() {
     if [ -n "$logs" ]; then
         # --- twin: run-rows (the SAME text lives in hostscripts/alert-digest.sh; a test pins equality) ---
         run_rows=$(zcat -f $logs 2>/dev/null | awk -v dstart="$dstart" '
-    function secs(t) { return substr(t,12,2)*3600 + substr(t,15,2)*60 + substr(t,18,2) }
+    # Seconds since a fixed day, offset taken off (mawk has no mktime). Seconds of the day,
+    # with a wrap at midnight, read a 4d11h53m replica as 11h53m (owner note #65).
+    function secs(t,   y, m, z) {
+        y = substr(t,1,4) + 0; m = substr(t,6,2) + 0; if (m < 3) { y--; m += 12 }
+        z = 0; if (substr(t,20,1) ~ /[-+]/) { z = substr(t,21,2)*3600 + substr(t,24,2)*60; if (substr(t,20,1) == "-") z = -z }
+        return (365*y + int(y/4) - int(y/100) + int(y/400) + int((153*(m-3)+2)/5) + substr(t,9,2)) * 86400 \
+             + substr(t,12,2)*3600 + substr(t,15,2)*60 + substr(t,18,2) - z
+    }
     /ZFS-JOB BEGIN/ || /ZFS-JOB END/ {
         day = substr($1,1,10)
         if (day < dstart) next
@@ -18554,7 +18583,7 @@ cmd_job_stats() {
         # duration of whatever ran before it -- a wrong number that looks right.
         d = ""
         if (sp[lbl] > 0) {
-            d = secs($1) - bt[lbl, sp[lbl]]; if (d < 0) d += 86400
+            d = secs($1) - bt[lbl, sp[lbl]]; if (d < 0) d = 0
             # a skip (rc 75) took no time and copied nothing: not in the average, not the max
             if (rc != 75) { tot[lbl] += d; c[lbl]++; if (d > mx[lbl]) mx[lbl] = d }
             delete bt[lbl, sp[lbl]]; sp[lbl]--
@@ -18577,13 +18606,20 @@ cmd_job_stats() {
         # --- twin end: run-rows ---
         # --- twin: ds-rows (the SAME text lives in hostscripts/alert-digest.sh; a test pins equality) ---
         ds_rows=$(zcat -f $logs 2>/dev/null | awk -v dstart="$dstart" '
-    function secs(t) { return substr(t,12,2)*3600 + substr(t,15,2)*60 + substr(t,18,2) }
+    # Seconds since a fixed day, offset taken off (mawk has no mktime). Seconds of the day,
+    # with a wrap at midnight, read a 4d11h53m replica as 11h53m (owner note #65).
+    function secs(t,   y, m, z) {
+        y = substr(t,1,4) + 0; m = substr(t,6,2) + 0; if (m < 3) { y--; m += 12 }
+        z = 0; if (substr(t,20,1) ~ /[-+]/) { z = substr(t,21,2)*3600 + substr(t,24,2)*60; if (substr(t,20,1) == "-") z = -z }
+        return (365*y + int(y/4) - int(y/100) + int(y/400) + int((153*(m-3)+2)/5) + substr(t,9,2)) * 86400 \
+             + substr(t,12,2)*3600 + substr(t,15,2)*60 + substr(t,18,2) - z
+    }
     substr($0,1,10) < dstart { next }
     /EXECUTING TRANSFER:/ { t0 = secs($0); ds = ""; next }
     /RECV CMD:/ { ds = $NF; next }
     /Transfer completed successfully/ {
         if (t0 > 0 && ds != "") {
-            d = secs($0) - t0; if (d < 0) d += 86400
+            d = secs($0) - t0; if (d < 0) d = 0
             n[ds]++; tot[ds] += d; if (d > mx[ds]) mx[ds] = d
             # The newest transfer of THIS dataset, by wall clock, so the row can
             # show what the last run cost rather than a sum nobody reads.

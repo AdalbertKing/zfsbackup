@@ -212,7 +212,8 @@ another pool, usually a disk that gets unplugged. Every run is bracketed by `zfs
   "Zoned Device: Device managed zones" (checked with `-d sat`, also through a USB bridge). On such a 2.5"
   disk over USB 2.5-4 MB/s was measured on a long copy, so a first copy of 800 GB takes about 3 days; a
   CMR disk avoids it. The USB bridge of that disk (0480:b301) offers only Bulk-Only transport (no UAS), so
-  `usb-storage` is not the host's choice. A freshly formatted disk is checked before it is called ready: it
+  `usb-storage` is not the host's choice and no setting switches it to UAS. For full copies choose a 3.5" CMR
+  disk in an enclosure with its own power supply. A freshly formatted disk is checked before it is called ready: it
   waits until a plain `zpool import` lists the new pool and refuses otherwise.
 - **A stopped copy still puts the disk away.** The cron line runs the gate's `detach` also when the
   whole job's process group is killed (TERM/INT/HUP).
@@ -597,7 +598,8 @@ exported by `zfs-job.sh`). The daily report's "dopisane" (added), `job-stats --r
 the F2 Runs history credit each job and run from these; without them they fall back to the
 `written` of target snapshots created in the window. The report uses the records for a job only
 once they cover the whole window (a record older than its start), so the week after an update
-is not reported from one day of records. `delsnaps.sh` records carry
+is not reported from one day of records. A copy neither of them can measure (the medium's pool is
+away, a passive copy with only older snapshots, a remote end) reads `?`, never `0B`. `delsnaps.sh` records carry
 `pattern`/`deleted`/`kept` instead, since it prunes rather than transfers. `status` is `success`,
 a failure, or a distinct non-success such as `skipped_paused` (the relation is paused),
 `skipped_lock` or `snapshot_only`, so a skipped run can never be read back as a fresh backup.
@@ -643,7 +645,7 @@ Usage: snapsend.sh [options] DATASETS [REMOTE]
 | Flag | Meaning |
 |---|---|
 | `-m <MESSAGE>` | Prefix for the new snapshot's name. Omitting it is legal but warned about, see below |
-| `-e` | Use the existing latest snapshot instead of creating a new one. A named dataset without snapshots fails the run. Under `-R` a member without snapshots is skipped; when the whole subtree has no snapshot at all, the run logs "nothing to copy" and ends rc 0, but when snapshots exist and none can be adopted (wrong family, all excluded by `-E`) the run fails. The Proxmox-reserved families (`__replicate_`, `vzdump`, `__migration__`) are never adopted as the newest/base under `-e`, with or without `-E`; an `-m` that names one of them (`-e -m __replicate_`) opts that family out of this. A dataset with only reserved snapshots refuses ("Every source snapshot on '<dataset>' matches an -E exclusion"), and under `-R` it is skipped as scaffolding. A member that holds other snapshots, all of them excluded by `-E`, is skipped too, but the end of the run names it (`NOT COPIED: <dataset> -- ...`, rc stays 0), and `zfs-job.sh` queues a WARNING "datasets not copied" for the daily report; give it a snapshot of a copied family, or exclude it with `-X` |
+| `-e` | Use the existing latest snapshot instead of creating a new one. A named dataset without snapshots fails the run. Under `-R` a member without snapshots is skipped; when the whole subtree has no snapshot at all, the run logs "nothing to copy" and ends rc 0, but when snapshots exist and none can be adopted (wrong family, all excluded by `-E`) the run fails. The Proxmox-reserved families (`__replicate_`, `vzdump`, `__migration__`) are never adopted as the newest/base under `-e`, with or without `-E`; an `-m` that names one of them (`-e -m __replicate_`) opts that family out of this. A dataset with only reserved snapshots refuses ("Every source snapshot on '<dataset>' matches an -E exclusion"), and under `-R` it is skipped as scaffolding. A member that holds other snapshots, all of them excluded by `-E` or none of the `-m` family, is skipped too, but the end of the run names it (`NOT COPIED: <dataset> -- ...`, rc stays 0), and `zfs-job.sh` queues a WARNING "datasets not copied" for the daily report; give it a snapshot of a copied family, or exclude it with `-X` |
 | `-E <PREFIX>` | Used with `-e`: never adopt a snapshot whose name starts with PREFIX as the newest/base, even when it is newer (the newest non-excluded snapshot wins). Repeatable. For passive pickups of a foreign system's snapshots. For a stream that carries children (`-r`, the first copy under `-H`) excluded snapshots are looked up in the whole subtree; when the first stream cannot start without carrying one, nothing is sent and the log says why. Inside an incremental an excluded snapshot lying between the base and the newest is not carried either: the engines then send the same data as a chain of `-i` steps through the snapshots that are not excluded (snapshots copied earlier are not removed). A PREFIX is a snapshot family name: letters, digits and `_ . : -` only |
 | `-t` | The second argument is the EXACT dataset to write, not a base to append the source name under. Used by restore, where the copy has to land back at its original path. Refused with several datasets, without a base, and with `-R` |
 | `-z` / `-Z` | Compress the stream with zstd (`-Z` is a synonym for `-z`). On by default against a remote target |
