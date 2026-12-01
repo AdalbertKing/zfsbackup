@@ -8024,7 +8024,7 @@ tiers_apply_ops() {   # <config working copy> <name> <ops...> -> TIERS_CHANGES; 
     local hasS=0; [ -n "$(relblock_sections "$wf" "$name" source)" ] && hasS=1
     [ -n "$(relblock_sections "$wf" "$name" target)$(relblock_sections "$wf" "$name" source)" ] \
         || fail "no section of '$name' says relation = $name"
-    TIERS_CHANGES=()
+    TIERS_CHANGES=(); TIERS_SEND=()
     local op v side="" key="" t f r h fld
     for op in "${ops[@]}"; do
         v="${op#*=}"
@@ -8056,14 +8056,24 @@ tiers_apply_ops() {   # <config working copy> <name> <ops...> -> TIERS_CHANGES; 
                     --send-schedule=*|--prune-schedule=*)
                         [ "$(printf '%s' "$v" | wc -w)" -eq 5 ] || fail "'$op' -- five cron fields"
                         fld="${op%%=*}"; fld="${fld#--}"; fld="${fld//-/_}"
+                        # The copy line is rendered from the [dataset:] sections -- the SOURCE side
+                        # of a local relationship, the target side of a pull. Written to the other
+                        # side, the hour changed nothing and rc was 0 (pve9 2026-12-01).
+                        local sside="$side"
+                        if [ "$fld" = send_schedule ]; then
+                            for sside in source target "$side"; do
+                                relblock_sections "$wf" "$name" "$sside" | grep_q '^\[dataset:' && break
+                            done
+                            TIERS_SEND+=("$key"$'\t'"$v")
+                        fi
                         local overridden=0
                         while IFS= read -r h; do
                             [ -n "$h" ] || continue
                             if [ -n "$(tiers_sec_field "$wf" "$h" "${fld}_$key")" ]; then
                                 set_or_remove_section_field "$wf" "$h" "${fld}_$key" "$v" || fail "could not set $fld in $h"; overridden=1
                             fi
-                        done < <(relblock_sections "$wf" "$name" "$side")
-                        [ "$overridden" -eq 1 ] || rb_set "$key" "$side" "$fld" "$v" ;;
+                        done < <(relblock_sections "$wf" "$name" "$sside")
+                        [ "$overridden" -eq 1 ] || rb_set "$key" "$sside" "$fld" "$v" ;;
                 esac
                 TIERS_CHANGES+=("$key: ${op#--}$([ "$side" = source ] && echo ' (source)')") ;;
             --drop-tier=*)
@@ -8148,6 +8158,129 @@ tiers_apply_ops() {   # <config working copy> <name> <ops...> -> TIERS_CHANGES; 
     relblock_write "$wf" "$name" || fail "could not write the [relation:$name] block"
 }
 
+# #40: a changed relationship's version of delete-relation's step 5.
+snapshots_left_say() {   # <old config> <new config> <name>
+    local left; left=$(snapshots_left "$@")
+    [ -n "$left" ] || return 0
+    echo "  Snapshots that STAY and that no line of the config prunes after this change:"
+    printf '%s\n' "$left"
+}
+
+# U181 (b) (Site-A 2026-11-05): an hourly copy of existing snapshots was moved from :40 to :02;
+# the snapshots are taken at :24, so before each copy the archive was 98 minutes old against a
+# warning at 90 -- a warning every hour on a healthy job. Said in the plan when a copy hour
+# changes; not refused. Only a passive copy has the gap: the others snapshot as they copy.
+# The snapshot's hour is read off the snapshots themselves (a received one keeps its creation
+# time), the threshold off the generated monitor line. Monthly and yearly: not compared (their
+# thresholds carry days of slack).
+tiers_gap_warnings() {   # <config> <name>; TIERS_SEND from tiers_apply_ops
+    local cfg="$1" name="$2" h one t sched period pat line scopes warn w ds res x
+    [ "${#TIERS_SEND[@]}" -gt 0 ] || return 0
+    local passive=0 rendered=""
+    local -a roots=()
+    while IFS= read -r h; do
+        case "$h" in '[dataset:'*) ;; *) continue ;; esac
+        [ "$(tiers_sec_field "$cfg" "$h" passive)" = yes ] && passive=1
+        ds="${h#\[dataset:}"; ds="${ds%\]}"
+        case "$ds" in *:*) ;; *) roots+=("$ds") ;; esac
+    done < <(relblock_sections "$cfg" "$name" source; relblock_sections "$cfg" "$name" target)
+    [ "$passive" -eq 1 ] || return 0
+    rendered=$(gencron_as_target -c "$cfg" 2>/dev/null) || return 0
+    # What feeds a local copy: pvesr, whose runs decide which snapshot is there to copy.
+    local pv="" m
+    PVESR_I=""; PVESR_SCS=()
+    [ "${#roots[@]}" -eq 0 ] || pvesr_interval_for_roots "${roots[@]}"
+    if [ -n "$PVESR_I" ]; then
+        for x in "${PVESR_SCS[@]}"; do
+            for ((m = 0; m < 1440; m++)); do pvesr_runs_at "$x" "$m" && pv+="$m,"; done
+            pv+=";"
+        done
+    fi
+    local -a RB_TIERS=() RB_KEYS=(); local -A RB=()
+    relblock_load "$cfg" "$name"
+    for one in "${TIERS_SEND[@]}"; do
+        t="${one%%$'\t'*}"; sched="${one#*$'\t'}"
+        case "$(tiers_cadence_rank "$t")" in 1) period=60 ;; 2) period=1440 ;; 3) period=10080 ;; *) continue ;; esac
+        pat=$(rb_get "$t" target pattern 2>/dev/null) || pat=$(rb_get "$t" source pattern 2>/dev/null) || continue
+        # -> the copies (a local scope that is not the source itself) and their tightest threshold
+        scopes=""; warn=""; w=""
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            local got="" s
+            local -a ss=(); IFS=',' read -r -a ss <<<"${line%%|*}"
+            for s in "${ss[@]}"; do
+                case "$s" in *:*) continue ;; esac
+                case " ${roots[*]-} " in *" $s "*) continue ;; esac
+                got+="$s "
+            done
+            [ -n "$got" ] || continue
+            scopes+="$got"; x=$(dur_seconds "${line#*|}")
+            [ -n "$x" ] && { [ -z "$w" ] || [ "$x" -lt "$w" ]; } && { w="$x"; warn="${line#*|}"; }
+        done < <(grep -F "check-snap-age.sh" <<<"$rendered" | grep -F -- " -L $name " \
+                 | sed -nE 's/.* "([^"]+)" "'"$pat"'" ([0-9]+[mhd]) [0-9]+[mhd] .*/\1|\2/p')
+        [ -n "$w" ] || continue
+        # shellcheck disable=SC2086
+        res=$(zfs list -H -p -t snapshot -o name,creation -r $scopes 2>/dev/null | LC_ALL=C awk -F'\t' \
+            -v pat="$pat" -v P="$period" -v now="$(date +%s)" -v off="$(date +%z)" -v sched="$sched" -v pv="$pv" '
+            function expand(f, lo, hi, A,   n, i, it, k, st, a, z, q) {
+                n = split(f, it, ",")
+                for (i = 1; i <= n; i++) {
+                    st = 1; q = it[i]
+                    if (split(q, k, "/") == 2) { q = k[1]; st = k[2] + 0 }
+                    if (st < 1) return 0
+                    if (q == "*") { a = lo; z = hi }
+                    else if (q ~ /^[0-9]+-[0-9]+$/) { split(q, k, "-"); a = k[1] + 0; z = k[2] + 0 }
+                    else if (q ~ /^[0-9]+$/) { a = q + 0; z = (st > 1) ? hi : a }
+                    else return 0
+                    for (; a <= z; a += st) A[a] = 1
+                }
+                return 1
+            }
+            function last_run(x,   i, r, best) {   # the last minute every replica schedule had run by
+                best = x
+                for (i = 1; i <= np; i++) {
+                    for (r = x; r > x - 2880; r--) if (((i SUBSEP (r % 1440)) in PV)) break
+                    if (r < best) best = r
+                }
+                return best
+            }
+            { p = index($1, "@"); sn = substr($1, p + 1); d = substr($1, 1, p - 1)
+              if (index(sn, pat) == 1 && $2 + 0 > S[d] + 0) S[d] = $2 + 0 }
+            END {
+                o = (substr(off, 2, 2) * 60 + substr(off, 4, 2)) * (substr(off, 1, 1) == "-" ? -1 : 1)
+                split(sched, c, " ")
+                if (c[3] != "*" || c[4] != "*") { print "unread"; exit }
+                if (!expand(c[1], 0, 59, M) || !expand(c[2], 0, 23, H) || !expand(c[5], 0, 7, W)) { print "unread"; exit }
+                if (7 in W) W[0] = 1
+                np = split(pv, sc, ";") - 1
+                for (i = 1; i <= np; i++) { n = split(sc[i], k, ","); for (j = 1; j < n; j++) PV[i, k[j] + 0] = 1 }
+                T = int(now / 60) + o; span = (3 * P > 4320) ? 3 * P : 4320; nf = 0
+                for (x = T; x < T + span; x++)
+                    if (((x % 60) in M) && ((int(x / 60) % 24) in H) && (((int(x / 1440) + 4) % 7) in W)) F[++nf] = x
+                if (nf < 2) { print "unread"; exit }
+                best = -1
+                for (d in S) {
+                    s = int(S[d] / 60) + o
+                    if (T - s > 2 * P + 1440) continue   # an abandoned dataset: its hour says nothing
+                    for (i = 1; i < nf; i++) {
+                        e = last_run(F[i]); age = F[i + 1] - (e - (((e - s) % P) + P) % P)
+                        if (age > best) { best = age; at = s }
+                    }
+                }
+                if (best < 0) { print "none"; exit }
+                printf "%d %02d %02d %d\n", best, int(at / 60) % 24, at % 60, (int(at / 1440) + 4) % 7
+            }')
+        case "$res" in
+            none|'') echo "  $t: no recent snapshot of '$pat' on the copy -- the new hour was not compared with the monitor's threshold ($warn)" ;;
+            unread)  echo "  $t: the new hour ($sched) was not compared with the monitor's threshold ($warn) -- check it by hand" ;;
+            *)  local age sh sm sd; read -r age sh sm sd <<<"$res"
+                [ $(( age * 60 )) -gt "$w" ] || continue
+                case "$period" in 60) x=":$sm" ;; 1440) x="$sh:$sm" ;; *) local -a dn=(Sun Mon Tue Wed Thu Fri Sat); x="${dn[$sd]} $sh:$sm" ;; esac
+                echo "  WARNING: $t: copied at '$sched', the copy gets up to $(seconds_dur $(( age * 60 ))) old before the next one (snapshots are taken at $x$([ -n "$PVESR_I" ] && echo ", brought by pvesr every $(seconds_dur "$PVESR_I")")) -- the monitor warns at $warn, so it will warn on a healthy job. Copy sooner after the snapshot, or raise $t.monitor (edit-config)" ;;
+        esac
+    done
+}
+
 cmd_set_tiers() {
     local name="" yes=0 plan=0 a
     local -a ops=()
@@ -8206,6 +8339,8 @@ cmd_set_tiers() {
     show_activation_proposal "$cronfile" "$workfile" || { rm -f "$workfile"; die "could not render the preview -- nothing was touched"; }
     echo "Relation '$name' -- tiers:"
     printf '  %s\n' "${TIERS_CHANGES[@]}"
+    snaponly_is || tiers_gap_warnings "$workfile" "$name"
+    snapshots_left_say "$cronfile" "$workfile" "$name"
     if [ "$plan" -eq 1 ] || [ "$yes" -ne 1 ]; then
         rm -f "$workfile"
         echo "plan only -- nothing installed (add --yes to install)"
@@ -10644,7 +10779,9 @@ Taking over older jobs (a v4 config written manually): remove their sections fir
         local -a RB_TIERS=() RB_KEYS=(); local -A RB=()
         tiers_apply_ops "$cand" "$lb_name" "${EDIT_TIER_OPS[@]}"
         echo "Tiers after the change (same config swap):"; printf '  %s\n' "${TIERS_CHANGES[@]}"
+        tiers_gap_warnings "$cand" "$lb_name"
     fi
+    [ "$lb_replace" -eq 1 ] && [ -n "$lb_name" ] && snapshots_left_say "$config" "$cand" "$lb_name"
     # U161: a passive copy's archive monitor follows the pvesr replica that feeds it --
     # warn at least 2 intervals, crit at least 3; a tier already looser keeps its own.
     if [ "$lb_passive" -eq 1 ] && [ -n "$lb_name" ]; then
@@ -10678,9 +10815,14 @@ Taking over older jobs (a v4 config written manually): remove their sections fir
             # late. A copy at a fixed hour goes right after the replica run that brings what
             # was due by then (pvesr_copy_minute); hourly copies (hour '*') are left alone,
             # the threshold above covers them. Day of week / month moves with a midnight wrap.
-            local _ss _cm _nm _f1 _f2 _f3 _f4 _f5 _d _schg=()
-            for _t in "${RB_TIERS[@]}"; do
-                _ss=$(rb_get "$_t" target send_schedule) || continue
+            # Into the [dataset:] section, where the copy line is rendered from: the hour went to
+            # <tier>.target_send_schedule, which no line reads, and the plan said "-> 02:10" over a
+            # cron at 01:49 (1.0.18 to 1.0.38; pve9 2026-12-01).
+            local _ss _cm _nm _f1 _f2 _f3 _f4 _f5 _d _sec _schg=()
+            for _t in "${RB_TIERS[@]}"; do while IFS= read -r _sec; do
+                case "$_sec" in '[dataset:'*) ;; *) continue ;; esac
+                _ss=$(tiers_sec_field "$cand" "$_sec" "send_schedule_$_t")
+                [ -n "$_ss" ] || _ss=$(rb_get "$_t" source send_schedule) || continue
                 read -r _f1 _f2 _f3 _f4 _f5 <<<"$_ss"
                 case "$_f1/$_f2" in *[!0-9/]*|/*|*/) continue ;; esac
                 _cm=$(( 10#$_f2 * 60 + 10#$_f1 ))
@@ -10691,9 +10833,10 @@ Taking over older jobs (a v4 config written manually): remove their sections fir
                     case "$_f5" in '*') ;; [0-6]) _f5=$(( (_f5 + 1) % 7 )) ;; *) continue ;; esac
                     case "$_f3" in '*') ;; [1-9]|1[0-9]|2[0-7]) _f3=$(( _f3 + 1 )) ;; *) continue ;; esac
                 fi
-                rb_set "$_t" target send_schedule "$(( _nm % 60 )) $(( _nm / 60 )) $_f3 $_f4 $_f5"
-                _schg+=("$_t: $_ss -> $(( _nm % 60 )) $(( _nm / 60 )) $_f3 $_f4 $_f5")
-            done
+                set_or_remove_section_field "$cand" "$_sec" "send_schedule_$_t" "$(( _nm % 60 )) $(( _nm / 60 )) $_f3 $_f4 $_f5" \
+                    || die "local-backup: could not set send_schedule_$_t in $_sec of the candidate"
+                _schg+=("$_t${roots[1]:+ ($_sec)}: $_ss -> $(( _nm % 60 )) $(( _nm / 60 )) $_f3 $_f4 $_f5")
+            done < <(relblock_sections "$cand" "$lb_name" source); done
             if [ "${#_pvch[@]}" -gt 0 ] || [ "${#_schg[@]}" -gt 0 ]; then
                 relblock_write "$cand" "$lb_name" || die "local-backup: could not write the [relation:$lb_name] block of the candidate"
             fi
@@ -14460,7 +14603,8 @@ cmd_activate_client() {
     if [ "$regen" -eq 1 ] && [ "${#EDIT_TIER_OPS[@]}" -gt 0 ]; then
         local -a RB_TIERS=() RB_KEYS=(); local -A RB=()
         tiers_apply_ops "$workfile" "$name" "${EDIT_TIER_OPS[@]}"
-        echo "Tiers after the change (same config swap):"; printf '  %s\n' "${TIERS_CHANGES[@]}"; echo
+        echo "Tiers after the change (same config swap):"; printf '  %s\n' "${TIERS_CHANGES[@]}"
+        tiers_gap_warnings "$workfile" "$name"; echo
     fi
     if [ "$regen" -eq 1 ]; then
         # THE FAMILY STAYS. A profile stamping another prefix is a different
@@ -14684,6 +14828,7 @@ cmd_activate_client() {
             echo "                     their existing snapshots STAY on the target and source -- remove them"
             echo "                     manually if not needed."
         fi
+        snapshots_left_say "$cronfile" "$workfile" "$name"
         echo
     fi
     # --plan: everything above ran (generation, gen-cron, dry-run, grant checks,
@@ -16682,6 +16827,131 @@ progress_forget_label() {
     printf '%s' "$n"
 }
 
+# #40 (Site-B pve0, 2026-11-25): a rebuilt relationship left `pve0_automated_*` behind -- 240
+# snapshots, over 138 GB, that no cron line pruned, found three weeks later by hand. A change that
+# takes prune lines away names what they pruned and nothing prunes after it. Read off the
+# GENERATED lines, so every mode is covered (local, pull, mirror, snaponly). Says, never destroys.
+# prune_scopes: <rendered cron on stdin> -> dataset TAB 1|0 (-R) TAB pattern ("*": the vacuum, every
+# family its -P list does not name) TAB -L label ("-": none) TAB "-P prefix:keep" words ("-": none),
+# one per dataset of each delsnaps line. No field is ever empty: `read` folds empty ones.
+prune_scopes() {
+    awk '{ p = index($0, "delsnaps.sh "); if (!p || $0 ~ /^[ \t]*#/) next
+           s = substr($0, p + 11); r = (s ~ /^ (.* )?-R /) ? 1 : 0; l = "-"; P = ""
+           if (match(s, / -L [^ ]+/)) l = substr(s, RSTART + 4, RLENGTH - 4)
+           if (s ~ / -B /) next
+           n = split(s, q, "\"")
+           for (i = 2; i + 3 <= n; i += 2) {
+               if (q[i-1] ~ / -P $/) { P = P (P == "" ? "" : " ") q[i]; continue }
+               if (q[i+1] == " " && q[i+3] ~ /^ -[A-Za-z]/) {
+                   m = split(q[i], d, ",")
+                   for (j = 1; j <= m; j++) if (d[j] != "")
+                       print d[j] "\t" r "\t" (q[i+2] == "" ? "*" : q[i+2]) "\t" l "\t" (P == "" ? "-" : P)
+                   break } } }'
+}
+# -> nothing, or: one line per dataset that HAS such snapshots ("    tank/a: 24 x automated_hourly, ..."),
+# a remote one counted through <host port> when given, "not counted" otherwise; then the commands that
+# remove them. New config empty: the relationship goes away (its lines, by -L, are what is taken).
+# REV-20261201-B07: coverage is decided per SNAPSHOT of every dataset the old lines reached (an old -R
+# line narrowed to its root leaves the children), and a command is never recursive: it names the datasets
+# counted, and only a prefix under which nothing on them is still pruned.
+snapshots_left() {   # <old config> <new config or ""> <name> [<host> <port>] [<local datasets not to list>]
+    local old="$1" new="$2" name="$3" host="${4:-}" port="${5:-22}" gone="${6:-}"
+    local was="" now="" d r list own feed="" q left
+    [ -f "$old" ] || return 0
+    was=$( die_confine_to_subshell; gencron_as_target -c "$old" 2>/dev/null ) || return 0
+    was=$(prune_scopes <<<"$was")
+    if [ -n "$new" ]; then
+        now=$( die_confine_to_subshell; gencron_as_target -c "$new" 2>/dev/null ) || return 0
+        now=$(prune_scopes <<<"$now")
+    else
+        now=$(awk -F'\t' -v n="$name" '$4 != n' <<<"$was")
+    fi
+    was=$(awk -F'\t' -v n="$name" '$4 == n && !s[$0]++' <<<"$was")
+    [ -n "$was" ] || return 0
+    # the snapshots of every dataset the old lines reach, once per (dataset, -R)
+    while IFS=$'\t' read -r d r; do
+        [ -n "$d" ] || continue
+        q=""
+        case "$d" in
+            *:*) own="${d#*:}"; q="${d%%:*}:"
+                 list="?"
+                 [ -z "$host" ] || list=$(rux_root_ssh "$host" "$port" "zfs list -H -o name -t snapshot $([ "$r" = 1 ] && echo -r || echo -d 1) -- $(printf '%q' "$own")" 2>/dev/null) || list="?" ;;
+            *)   if [ "$r" = 1 ]; then list=$(zfs list -H -o name -t snapshot -r -- "$d" 2>/dev/null) || list="?"
+                 else list=$(zfs list -H -o name -t snapshot -d 1 -- "$d" 2>/dev/null) || list="?"; fi ;;
+        esac
+        if [ "$list" = "?" ]; then feed+="U"$'\t'"$d"$'\n'
+        else feed+=$(awk -v q="$q" 'index($0, "@") { print "L\t" q $0 }' <<<"$list")$'\n'; fi
+    done < <(awk -F'\t' '!s[$1 "\t" $2]++ { print $1 "\t" $2 }' <<<"$was")
+    left=$({ sed 's/^/W\t/' <<<"$was"; [ -z "$now" ] || sed 's/^/N\t/' <<<"$now"; printf '%s' "$feed"; for d in $gone; do printf 'G\t%s\n' "$d"; done; } \
+        | awk -F'\t' -v dels="$SCRIPT_DIR/delsnaps.sh" '
+        function word(list, nm, all,   k, n, i, w) {   # is nm of a family the -P list names (all: with :all)?
+            if (list == "-") return 0
+            n = split(list, k, " ")
+            for (i = 1; i <= n; i++) { w = k[i]; if (all && w !~ /:all$/) continue
+                sub(/:[^:]*$/, "", w); if (w != "" && index(nm, w) == 1) return 1 }
+            return 0 }
+        function reach(ds, d, r) { return ds == d || (r == 1 && index(ds, d "/") == 1) }
+        function pruned(ds, nm,   i) {   # by a line that stays
+            for (i = 1; i <= nn; i++) if (reach(ds, nd[i], nr[i])) {
+                if (np[i] == "*") { if (!word(nx[i], nm, 1)) return 1 }
+                else if (index(nm, np[i]) == 1) return 1 }
+            return 0 }
+        function took(ds, nm,   i, best) {   # the longest pattern that pruned it, "*" the vacuum, "" none
+            best = ""
+            for (i = 1; i <= wn; i++) if (reach(ds, wd[i], wr[i])) {
+                if (wp[i] == "*") { if (best == "" && !word("__replicate_: __migration__: vzdump: " wx[i], nm, 0)) best = "*" }
+                else if (index(nm, wp[i]) == 1 && (best == "" || best == "*" || length(wp[i]) > length(best))) best = wp[i] }
+            return best }
+        function bare(nm) { sub(/_?[0-9][0-9][0-9][0-9]-[0-9][0-9]-.*$/, "", nm); return nm }
+        function add(ds, fam, txt) { if (!(ds in said)) { order[++on] = ds; said[ds] = txt } else said[ds] = said[ds] ", " txt }
+        $1 == "W" { wn++; wd[wn] = $2; wr[wn] = $3; wp[wn] = $4; wx[wn] = $6 }
+        $1 == "N" { nn++; nd[nn] = $2; nr[nn] = $3; np[nn] = $4; nx[nn] = $6 }
+        $1 == "U" { un[$2] = 1 }
+        $1 == "G" { gn++; gd[gn] = $2 }
+        $1 == "L" { if (!($2 in have)) { have[$2] = 1; s[++sn] = $2 } }
+        END {
+            for (i = 1; i <= sn; i++) {
+                at = match(s[i], /@[^@]*$/); ds = substr(s[i], 1, at - 1); nm = substr(s[i], at + 1)
+                sd[i] = ds; sm[i] = nm
+                o[i] = took(ds, nm); if (o[i] != "" && pruned(ds, nm)) o[i] = ""
+                for (g = 1; g <= gn; g++) if (reach(ds, gd[g], 1)) o[i] = ""
+            }
+            # a prefix is only offered where every snapshot of the dataset under it is one of these
+            for (i = 1; i <= sn; i++) if (o[i] != "") {
+                f = o[i]
+                if (f != "*" && !((sd[i], f) in chk)) { chk[sd[i], f] = 1
+                    for (j = 1; j <= sn; j++) if (sd[j] == sd[i] && o[j] == "" && index(sm[j], f) == 1) { mix[sd[i], f] = 1; break } }
+            }
+            for (i = 1; i <= sn; i++) if (o[i] != "") {
+                f = o[i]; if (f == "*" || ((sd[i], f) in mix)) f = bare(sm[i])
+                if (!((sd[i], f) in c)) { kn++; kd[kn] = sd[i]; kf[kn] = f }
+                c[sd[i], f]++
+            }
+            for (k = 1; k <= kn; k++) {
+                ds = kd[k]; f = kf[k]; ok = (f != "")
+                for (j = 1; ok && j <= sn; j++) if (sd[j] == ds && o[j] == "" && index(sm[j], f) == 1) ok = 0
+                add(ds, f, c[ds, f] " x " (f == "" ? "(no family in the name)" : f) (ok ? "" : " (no command: others under this name stay)"))
+                if (ok) { h = (ds ~ /:/) ? substr(ds, 1, index(ds, ":") - 1) : ""; own = ds; if (h != "") own = substr(ds, index(ds, ":") + 1)
+                    if (!((h, f) in cmd)) { cn++; ch[cn] = h; cf[cn] = f; cmd[h, f] = own } else cmd[h, f] = cmd[h, f] "," own }
+            }
+            # what could not be read: said, unless a line that stays reaches all the old one did
+            for (w = 1; w <= wn; w++) if (wd[w] in un) {
+                ds = wd[w]; root = 0; whole = 0
+                for (g = 1; g <= gn; g++) if (reach(ds, gd[g], 1)) whole = 1
+                for (i = 1; i <= nn; i++) if (reach(ds, nd[i], nr[i])) {
+                    if (wp[w] == "*" ? (np[i] == "*") : (np[i] == "*" ? !word(nx[i], wp[w], 1) : index(wp[w], np[i]) == 1)) {
+                        root = 1; if (wr[w] == 0 || nr[i] == 1) whole = 1 } }
+                if (whole) continue
+                txt = (wp[w] == "*" ? "every other family" : wp[w]) " (not counted" (wr[w] == 1 ? (root ? "; only the datasets under it" : ", nor on the datasets under it") : "") ")"
+                if (!((ds, txt) in dup)) { dup[ds, txt] = 1; add(ds, "", txt) }
+            }
+            for (i = 1; i <= on; i++) print "       " order[i] ": " said[order[i]]
+            if (cn > 0) print "       to remove them (each line only lists; without -n it DESTROYS them, and another copy may need them as its base):"
+            for (i = 1; i <= cn; i++) print "         " (ch[i] == "" ? dels : "on " ch[i] ": delsnaps.sh") " -n \"" cmd[ch[i], cf[i]] "\" \"" cf[i] "\" -H0"
+        }')
+    [ -z "$left" ] || printf '%s\n' "$left"
+}
+
 cmd_delete_relation() {
     local name="" yes=0 keep_source=0 keep_record=0 destroy=0 ask=0 check_source=0 a
     for a in "$@"; do
@@ -16806,6 +17076,19 @@ cmd_delete_relation() {
         echo "  4. copies    : NOT offered -- a mirror whose seed never finished: $mirror_unproven may be this host's own datasets (same names as on the source); check and remove manually if they are copies"
     else
         echo "  4. copies    : KEPT on this host${copies:+ ($copies)} -- pass --destroy-copies to destroy them too"
+    fi
+    # #40: what this relationship pruned and nothing prunes after it. The source is asked only
+    # where the plan may ask it (--check-source); no CRON_CONFIG in the record = never activated.
+    if [ "$do_collector" -eq 1 ] && [ -n "${CRON_CONFIG:-}" ]; then
+        local left="" _lh="" _lg=""
+        [ "$check_source" -eq 1 ] && [ "$no_root" -eq 0 ] && _lh="$host"
+        [ "$destroy" -eq 1 ] && _lg="$copies"
+        left=$( die_confine_to_subshell; cron_context_resolve record "" "" "$CRON_CONFIG" "${LOCAL_USER:-}" >/dev/null 2>&1
+                snapshots_left "$CRON_CTX_FILE" "" "$name" "$_lh" "${port:-22}" "$_lg" )
+        if [ -n "$left" ]; then
+            echo "  5. snapshots : STAY, and no line of $CRON_CONFIG prunes them after this:"
+            printf '%s\n' "$left"
+        fi
     fi
     replica_restart_warning "$copies"
     # U154 (customer site 2026-11-04): deleting a relationship took its cron lines away while its
@@ -17065,6 +17348,7 @@ local_source_change() {   # <add|remove> <name> <dataset> <yes 0|1>
     fi
     show_activation_proposal "$cronfile" "$workfile" || { rm -f "$workfile"; die "could not render the preview -- nothing was touched"; }
     echo "Relation '$name': $([ "$how" = add ] && echo "source $ds is added" || echo "source $ds is dropped") (other sections unchanged)"
+    [ "$how" = add ] || snapshots_left_say "$cronfile" "$workfile" "$name"
     if [ "$yes" -ne 1 ]; then
         rm -f "$workfile"
         echo "plan only -- nothing installed (add --yes to install)"
@@ -17282,6 +17566,7 @@ cmd_remove_source() {
         # live run on pve10 ended with /etc/zfs-snapshot-all/jobs.pve10.conf
         # GONE while the installed cron kept running from it. A stub could not
         # have shown that; the host did, in one command.
+        snapshots_left_say "$CRON_CONFIG" "$workfile" "$name"
         atomic_replace_and_install "$CRON_CONFIG" "$workfile" \
             || die "remove-source: could not install the config without '$landing' -- the source side is already narrowed; re-run this command."
         log "remove-source: '$landing' is out of $CRON_CONFIG and out of the installed cron"
@@ -17543,6 +17828,7 @@ cmd_set_datasets() {
     chmod 0644 "$workfile" 2>/dev/null || :
     gencron_as_target -c "$workfile" >/dev/null 2>&1 \
         || die "set-datasets: the rewritten config did not validate, so NOTHING here was replaced$([ "$remote" -eq 1 ] && echo " (the source's scope is already set; re-running retries)")"
+    snapshots_left_say "$CRON_CONFIG" "$workfile" "$name"
     atomic_replace_and_install "$CRON_CONFIG" "$workfile" \
         || die "set-datasets: could not install the rewritten config"
 

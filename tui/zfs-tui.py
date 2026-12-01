@@ -2162,7 +2162,7 @@ def sort_zad_rows(rows, mode, data):
 # juz bieglo, i to, ktore pobiegnie. Jedna os czasu z kreska "teraz": nad nia
 # biegi z ostatnich PRZ_PAST_H godzin (job-stats --runs, z dziennika crona), pod
 # nia nadchodzace z najblizszych PRZ_AHEAD_H (z linii crona, co najmniej jeden
-# na zadanie). F8 chowa wykonane, F9 grupuje po relacji (w grupie chronologicznie).
+# na zadanie). Ctrl-W kolejka/historia, Ctrl-G grupuje po relacji (w grupie chronologicznie).
 # Lista = kiedy i z jakim skutkiem; panel = jak ustawione + ten bieg; dol =
 # zrodlo -> cel tego biegu. Kazdy fakt w jednym miejscu.
 # A15 (wlasciciel 2026-11-06, field: "moglem sprawdzac wstecz, a to bardzo wazne"): 12 h
@@ -2208,11 +2208,12 @@ def tab_title(name, tabs, ti):
     return (u"%s: " % name if name else u"") + u"  ".join(parts)
 
 
-def table_fit(heads, rows, inner, ch, prio=None, flex=0, drop_first=False):
+def table_fit(heads, rows, inner, ch, prio=None, flex=0, drop_first=False, lcut=()):
     """Kolumny na miare tresci (nie wezsze niz naglowek), odstep 2..4. Za szeroko --
     najpierw traci szerokosc kolumna `flex` (do 12 znakow), potem odpadaja kolumny
     najmniej wazne (`prio`: indeksy od najwazniejszej). Kolejnosc na ekranie
-    zostaje. -> (naglowek, linie)"""
+    zostaje. `lcut`: kolumny ucinane od poczatku (sciezki roznia sie koncem).
+    -> (naglowek, linie)"""
     n = len(heads)
     w = [max([len(heads[i])] + [len(u"%s" % (r[i] if r[i] is not None else "")) for r in rows]) for i in range(n)]
     nat = list(w)
@@ -2263,12 +2264,12 @@ def table_fit(heads, rows, inner, ch, prio=None, flex=0, drop_first=False):
         gap = max(2, min(4, 2 + (inner - total(keep)) // (len(keep) - 1)))
     sep = " " * gap
     hdr = sep.join(fit(heads[i], w[i]) for i in keep)
-    lines = [sep.join(fit(r[i] if r[i] not in (None, "") else "-", w[i], ch) for i in keep) for r in rows]
+    lines = [sep.join((fit_left if i in lcut else fit)(r[i] if r[i] not in (None, "") else "-", w[i], ch) for i in keep) for r in rows]
     return hdr, lines
 
 
 def render_tabbed(data, width, height, now, ch, screen, title, heads, cells, cursor, list_foot,
-                  det_title, det_pairs, child, focus, pair_cursor, actions, empty_lines=(), prio=None, flex=0, pinned=(), drop_first=False):
+                  det_title, det_pairs, child, focus, pair_cursor, actions, empty_lines=(), prio=None, flex=0, pinned=(), drop_first=False, lcut=()):
     """Ekran wg reguly U21: u gory lista (lewo) i szczegoly (prawo), na dole
     zakladki z dziecmi wiersza. `child` = None: bez dolnego panelu (F4) -- wtedy
     ponizej 150 kolumn panel idzie pod liste, jak dotad."""
@@ -2293,7 +2294,7 @@ def render_tabbed(data, width, height, now, ch, screen, title, heads, cells, cur
         top_h = max(len(cells) + len(pinned) + 4, 7, min(panel_need, avail - need_child))
         top_h = min(top_h, avail - min(need_child, max(5, avail // 3)))
     inner = lbw - 4
-    hdr, rest = table_fit(heads, cells, inner, ch, prio, flex, drop_first)
+    hdr, rest = table_fit(heads, cells, inner, ch, prio, flex, drop_first, lcut)
     list_h = max(1, top_h - 4)
     # pinned (F4, wlasciciel 2026-11-18: ".. [przegląd]" zawsze na gorze, nie przewija sie):
     # cale linie pod naglowkiem, poza kolumnami tabeli (nie obcina ich szerokosc kolumny i nie
@@ -2368,7 +2369,7 @@ def render_tabbed(data, width, height, now, ch, screen, title, heads, cells, cur
             cbody.append("")
         many = len(child["tabs"]) > 1
         snaps = any(it.get("relname") and it.get("pair") is not None for it in child.get("items") or [])
-        cfoot = (child.get("foot") or ((_(u"m migawki   ") if snaps else u"") + _(u"Enter okno   ") + (_(u"←→ zakładki   ") if many else u"")
+        cfoot = (child.get("foot") or ((_(u"Enter migawki   ") if snaps else _(u"Enter okno   ")) + (_(u"←→ zakładki   ") if many else u"")
                  + _(u"Esc wraca   Tab do linii poleceń"))) if in_child else ""
         bottom = box(ch, tab_title(child.get("name"), child["tabs"], child.get("ti", 0)), cbody, width, footer=cfoot)
         if pcur is not None:
@@ -2580,20 +2581,22 @@ def build_runs(data, jobrows, now, show_done=True, grouped=False, past_h=PRZ_PAS
         # Bieg z dziennika jest JEDEN na etykiete: dwa szczeble jednej linii crona (pve10:
         # pobranie hourly i daily w jednym snapget) nie dostaja go po razie (zmierzone 10-27).
         # A15: bieg TRWAJACY (koniec "-", rc -1) jest widoczny zawsze -- takze przy schowanych
-        # wykonanych (F8) i gdy ruszyl dawniej niz okno (pierwsza kopia na USB: dwie doby).
+        # wykonanych i gdy ruszyl dawniej niz okno (pierwsza kopia na USB: dwie doby).
         # W terenie trwajaca replika byla widac tylko jako "nadchodzacy".
         if lbl and lbl not in shown:
             shown.add(lbl)
             prev, mine = None, []
             for x in runs_by.get(lbl, []):
                 st, en = iso_epoch(x.get("start") or ""), iso_epoch(x.get("end") or "")
-                at = en or st
+                at = en or st   # okno historii: po koncu
                 p_end, prev = prev, (en or st)
                 running = en is None and x.get("rc") in (-1, None) and st is not None
                 if not running and (not show_done or at is None or at < now - past_h * 3600):
                     continue
                 r = dict(base)
-                r.update({"past": True, "at": at, "start": st, "end": en, "rc": x.get("rc"), "err": x.get("error") or "",
+                # #37 (wlasciciel 2026-11-25): "Kiedy" = START, jak w cronie -- trwajacy i
+                # nadchodzacy juz tak mialy, zakonczony pokazywal koniec.
+                r.update({"past": True, "at": st or en, "start": st, "end": en, "rc": x.get("rc"), "err": x.get("error") or "",
                           "prev_end": p_end})
                 mine.append(r)
             # U112 (wlasciciel 2026-10-28, symulacja A): godzinowe prune to byly dwie trzecie
@@ -2709,9 +2712,9 @@ def runs_merge(rows):
         for r in ms:
             items += [x for x in r["items"] if all(x is not y for y in items)]
             jobs += [j for j in run_jobs(r) if all(j is not y for y in jobs)]
-        # Nadchodzacy: termin najwczesniejszej linii paczki (U189); wykonany: koniec ostatniej.
+        # Termin (U189) albo start (#37) najwczesniejszej linii paczki.
         agg.update({"agg": ms, "items": items, "jobs": jobs,
-                    "at": max(r["at"] for r in ms) if agg["past"] else min(r["at"] for r in ms),
+                    "at": min(r["at"] for r in ms),
                     "label": u"\0".join(sorted(r.get("label") or u"" for r in ms)),
                     "agg_bad": len([r for r in ms if run_failed(r)]), "fold_n": None})
         t0 = min(r.get("start") if r.get("past") and r.get("start") else r["at"] for r in ms)
@@ -2784,6 +2787,33 @@ def snaps_index(data):
     return idx
 
 
+def job_landing(j):
+    """(zrodlo, cel) zadania z celem tam, gdzie kopia NAPRAWDE lezy: kopia lokalna laduje pod
+    <cel>/<dataset zrodla>. Sam <cel> bywa wspolny z innymi relacjami -- dol F2 liczyl tam ich
+    migawki i pokazywal nie ten dataset (pve10 2026-12-01)."""
+    src, dst = job_src_dst(j)
+    if j.get("direction") == "local" and j.get("section_kind") != "prune" and dst not in ("", "-", "?"):
+        dst = dst.rstrip("/") + "/" + src
+    return src, dst
+
+
+def run_job_bytes(r, j, data, only):
+    """Dane zadania j w biegu r: to, co zmierzyl silnik (ta sama miara co kolumna Dane listy),
+    gdy rekordy naleza do tego jednego zadania; inaczej szacunek z migawek. `only`: j jest
+    jedynym zadaniem biegu."""
+    if r.get("past") and only:
+        b = run_xfer_bytes(r, data)
+        if b is not None:
+            return b
+    for q in r.get("agg") or []:
+        qj = run_jobs(q)
+        if len(qj) == 1 and qj[0].get("scope") == j.get("scope"):
+            b = run_xfer_bytes(q, data)
+            if b is not None:
+                return b
+    return run_dataset_bytes(r, j, data)
+
+
 def run_dataset_bytes(r, j, data):
     """Ile wniosl bieg r dla zadania j: suma `written` migawek jego rodziny na zbiorze,
     na ktorym laduja (cel; przy samych migawkach -- zrodlo), powstalych po poprzednim
@@ -2794,7 +2824,7 @@ def run_dataset_bytes(r, j, data):
     # tam, nie tu -- "-", nie zero.
     if j.get("section_kind") == "prune" or u"prune" in (r["item"].get("task") or u""):
         return None
-    src, dst = job_src_dst(j)
+    src, dst = job_landing(j)
     where = dst if j.get("direction") not in ("snaponly",) else src
     if not where or where in ("-", "?") or "@" in where or ":" in where:
         return None
@@ -2904,13 +2934,18 @@ def run_when(at):
     return time.strftime(DT_FMT, time.localtime(at)) if at else u"-"
 
 
-def run_pairs(r, now, ch):
+def run_pairs(r, now, ch, data=None):
     """Grupa "Ten bieg" / "Nadchodzacy bieg" w panelu."""
     if r.get("past"):
         pairs = [group(ch, _(u"Ten przebieg")), (_(u"Kiedy"), time.strftime(DT_FMT + ":%S", time.localtime(r["at"]))),
                  (_(u"Wynik"), run_result(r))]
         if r.get("start") and r.get("end"):
             pairs.append((_(u"Czas"), fmt_dur(r["end"] - r["start"])))
+        # U95 (2026-12-01): ponizej ok. 150 kolumn lista gubi kolumne Dane -- ilosc danych
+        # TEGO biegu stoi wiec takze w panelu.
+        b = run_bytes(r, data) if data is not None else None
+        if b is not None:
+            pairs.append((_(u"Dane"), hbytes_short(b)))
         if r.get("fold_n"):
             pairs.append((_(u"Zwinięte"), _(u"udane przebiegi: %d, od %s (ten = ostatni)") % (
                 # Lab F2 25.11: w historii 72 h zwiniecie siega dni wstecz -- sama godzina
@@ -2986,9 +3021,10 @@ def run_children(r, data, now, ch):
                           "pairs": [(_(u"Źródło"), s_), (_(u"Cel"), dst)],
                           "title": u"%s -- %s" % (r["name"], s_)})
         return {"items": items}
-    for j in run_jobs(r):
+    rjobs = run_jobs(r)
+    for j in rjobs:
         if True:
-            src, dst = job_src_dst(j)
+            src, dst = job_landing(j)
             key = (src, dst)
             if key in seen:
                 continue
@@ -3002,7 +3038,7 @@ def run_children(r, data, now, ch):
                     if lo <= st_ <= hi and (ds_of(x.get("dataset")) == s_ or (x.get("target") or "") == d_):
                         t = x
                         break
-            b = run_dataset_bytes(r, j, data)
+            b = run_job_bytes(r, j, data, len(rjobs) == 1)
             items.append({"cells": [side_words(src) or u"-", side_words(dst) or u"-", hbytes_short(b) if b is not None else u"-"],
                           "pairs": transfer_detail_pairs(t, now, ch, data) if t else [(_(u"Źródło"), side_words(src, here_name(data)) or u"-"), (_(u"Cel"), side_words(dst, here_name(data)) or u"-")],
                           "title": u"%s -- %s" % (r["name"], s_ or d_)})
@@ -3506,7 +3542,7 @@ def render_zadania(data, rows, cursor, width, height, now, ch, message="", show_
             det_title = u"%s -- %s" % (r["name"], it.get("task") or u"")
             det = rel_detail_pairs(it, data, now, ch)
         elif it["kind"] == "replica":
-            det = run_pairs(r, now, ch) + replica_detail_pairs(it["replica"], ch, it["srow"], data.failed("stats"))
+            det = run_pairs(r, now, ch, data) + replica_detail_pairs(it["replica"], ch, it["srow"], data.failed("stats"))
         else:
             one = dict(it)
             one["jobs"] = run_jobs(r)
@@ -3517,7 +3553,7 @@ def render_zadania(data, rows, cursor, width, height, now, ch, message="", show_
                 # panel liczy przebiegi TEJ linii crona, nie pierwszej z wiersza zadania
                 srow, vol = job_stats_for(data, one["job"], r["label"])
                 one.update({"clabel": r["label"], "srow": srow, "srows": [srow] if srow else [], "vol": vol, "fails": [], "discards": []})
-            det = run_pairs(r, now, ch) + job_panel_pairs(one, data, now, ch)
+            det = run_pairs(r, now, ch, data) + job_panel_pairs(one, data, now, ch)
         kids = run_children(r, data, now, ch) if not r.get("static") else {"items": []}
         child = {"name": det_title, "tabs": TABS["zadania"], "ti": 0, "items": kids["items"],
                  "heads": [_(u"Źródło"), _(u"Cel"), _(u"Dane")], "prio": [0, 1, 2], "rows": 5,
@@ -3708,8 +3744,7 @@ def screen_actions(active, hide_gone=False, paused=False, show_done=True, groupe
                 ("F9", u"Eksport/Import", u"Plik")]
     if active == "odzysk":
         # KOPIE (U82): Enter przeglada (migawka RO + mc), F9 przywraca -- ten sam wybor zrodla.
-        # F8 grupuje po relacji jak F9 na F2 (wlasciciel 2026-10-29: „tak jak F2 -- wszystkie
-        # mozliwosci”); F9 zostaje Przywroc, wiec grupowanie jest tu pod F8.
+        # Grupowanie po relacji: Ctrl-G na ramce, jak na F2 (wlasciciel 2026-11-18).
         return [("F7", u"Przeglądaj", u"Przeglądaj"), ("F9", u"Przywróć", u"Przywróć")]
     if active == "nosniki":
         # Krótkie (3. pole) tylko, gdy pasek się nie mieści: przy 80 kolumnach F9 wypychał F10.
@@ -4561,11 +4596,6 @@ def pair_source_dataset(pr):
     return s.rsplit(":", 1)[-1]
 
 
-def snap_short(n):
-    """automated_hourly_2026-10-20_18-17 -> hourly_2026-10-20_18-17 (przedrostek hosta zostaje)."""
-    return re.sub(r"(^|_)automated_", r"\1", n, count=1)
-
-
 def snap_pair_rows(d):
     """U38: migawki obu stron wyrownane po GUID, od najstarszej. Wiersz: (znak, src|None, tgt|None).
     '=' po obu stronach, '>' tylko u zrodla (jeszcze nie skopiowana), ' ' tylko w kopii."""
@@ -4593,65 +4623,81 @@ def snap_pair_rows(d):
     return out
 
 
-def snap_pair_summary(d, rows):
-    """Stopka tresci: baza nastepnej kopii przyrostowej (najnowsza wspolna, inaczej zakladka)."""
+def snap_pair_total(d, rows):
+    """Grupa "Razem" panelu: baza nastepnej kopii przyrostowej (najnowsza wspolna, inaczej
+    zakladka), liczby migawek, ile do skopiowania."""
     both = [r for r in rows if r[0] == "="]
     has_tgt = bool((d.get("target") or {}).get("dataset"))
     nsrc = sum(1 for r in rows if r[1]); ntgt = sum(1 for r in rows if r[2])
     if not has_tgt:
-        return _(u"Migawki na źródle: %d (ta relacja nie robi kopii)") % nsrc
+        return [(_(u"Źródło"), "%d" % nsrc), (_(u"Kopia"), _(u"ta relacja nie robi kopii"))]
     if both:
-        base = _(u"Baza następnej kopii: %s") % snap_short(both[-1][1]["snap"])
+        base = u"@" + both[-1][1]["snap"]
     else:
         tg = [r[2] for r in rows if r[2]]
         bm = [b for b in (d.get("source") or {}).get("bookmarks") or [] if tg and b.get("guid") == tg[-1].get("guid")]
-        base = (_(u"Baza: zakładka %s (wspólnej migawki brak)") % bm[0]["name"]) if bm else _(u"Baza: BRAK -- następna kopia od zera")
-    only_src = sum(1 for r in rows if r[0] == ">")
-    return _(u"%s   Źródło %d / kopia %d   do skopiowania: %d") % (base, nsrc, ntgt, only_src)
+        base = (_(u"zakładka %s (wspólnej migawki brak)") % bm[0]["name"]) if bm else _(u"BRAK -- następna kopia od zera")
+    return [(_(u"Baza"), base), (_(u"Źródło"), "%d" % nsrc), (_(u"Kopia"), "%d" % ntgt),
+            (_(u"Do skopiowania"), "%d" % sum(1 for r in rows if r[0] == ">"))]
 
 
-def snap_cell(s, w, now):
-    if not s:
-        return " " * w
-    age = max(0, now - int(s.get("creation") or 0))
-    a = ("%dd" % (age // 86400)) if age >= 86400 else ("%dh" % (age // 3600)) if age >= 3600 else ("%dm" % (age // 60))
-    t = time.strftime(DT_FMT, time.localtime(int(s.get("creation") or 0)))
-    tail = "%s %4s %6s%s" % (t, a, hbytes_short(int(s.get("used") or 0)), " [hold]" if int(s.get("holds") or 0) else "")
-    name_w = max(8, w - len(tail) - 1)
-    return fit("%-*s %s" % (name_w, fit(snap_short(s.get("snap", "")), name_w), tail), w)
+def snap_pair_child(d):
+    """Wiersz dolnej zakladki okna migawek pary: zrodlo -> kopia."""
+    s = d.get("source") or {}
+    t = d.get("target") or {}
+    host = host_name(s.get("host"))
+    src = (u"%s:%s" % (host, s.get("dataset") or "?")) if host else (s.get("dataset") or "?")
+    return [src, t.get("dataset") or _(u"bez kopii")]
 
 
-def snap_pair_lines(d, width, side, now):
-    """U38 okno migawek pary: dwa panele obok siebie (zrodlo | kopia) od ~120 kolumn,
-    wezej -- jeden panel naraz (Tab przelacza). Lista od NAJNOWSZEJ (gora = teraz)."""
+def render_snap_pair(base, data, obj, width, height, now, ch):
+    """U38/U121 okno migawek pary w ukladzie F2: tabela jak `zfs list -t snapshot` (NAJNOWSZA na
+    gorze), fakty o migawce z prawej, para zrodlo -> kopia na dole. Kolumny mowia, po ktorej
+    stronie migawka jest i ile tam zajmuje; znak: = wspolna, > do skopiowania."""
+    d = obj["data"]
     chrono = snap_pair_rows(d)
     rows = list(reversed(chrono))
-    s_ds = (d.get("source") or {}).get("dataset", "?")
-    t_ds = (d.get("target") or {}).get("dataset") or ""
-    host = host_name((d.get("source") or {}).get("host")) or _(u"ten host")
-    out = [fit(snap_pair_summary(d, chrono), width - 4), ""]
-    for side_name in ("source", "target"):
+    has_tgt = bool((d.get("target") or {}).get("dataset"))
+    cur = obj["cur"] = min(max(0, obj.get("cur", 0)), max(0, len(rows) - 1))
+    cells = []
+    for m, s, t in rows:
+        x = s or t
+        used = lambda v: hbytes_short(int(v.get("used") or 0)) if v else u"-"
+        at = time.strftime(DT_FMT, time.localtime(int(x.get("creation") or 0)))
+        cells.append([u"%s @%s" % (m, x.get("snap", ""))] + ([used(s), used(t)] if has_tgt else [used(s)]) + [at])
+    heads = [u"  NAME"] + ([_(u"Źródło"), _(u"Kopia")] if has_tgt else [u"USED"]) + [u"CREATION"]
+    det, title = [], u""
+    if rows:
+        m, s, t = rows[cur]
+        x = s or t
+        both = [r for r in chrono if r[0] == "="]
+        title = u"@" + x.get("snap", "")
+        state = {"=": _(u"po obu stronach"), ">": _(u"tylko na źródle, do skopiowania")}.get(
+            m, _(u"tylko na źródle") if s else _(u"tylko w kopii"))
+        det = [group(ch, _(u"Migawka")), (_(u"Migawka"), title), (_(u"Czas"), fmt_full(x.get("creation")) if x.get("creation") else u"-")]
+        if has_tgt:
+            det.append((_(u"Stan"), state))
+            if both and x.get("guid") == both[-1][1].get("guid"):
+                det.append((_(u"Baza"), _(u"baza następnej kopii")))
+        hold = [w for w, v in ((_(u"źródło"), s), (_(u"kopia"), t)) if v and int(v.get("holds") or 0)]
+        if hold:
+            det.append((u"hold", u", ".join(hold)))
+    det += [("", ""), group(ch, _(u"Razem"))] + snap_pair_total(d, chrono)
+    for side_name, word in (("source", _(u"BŁĄD źródła")), ("target", _(u"BŁĄD kopii"))):
         e = (d.get(side_name) or {}).get("error")
         if e:
-            out.append(fit(_(u"BŁĄD %s: %s") % (_(u"źródła") if side_name == "source" else _(u"kopii"), e), width - 4))
-    inner = width - 4
-    two = bool(t_ds) and inner >= 116
-    if two:
-        w = (inner - 7) // 2
-        out.append(fit(u"  %-*s │   %s" % (w, fit(_(u"ŹRÓDŁO %s  %s") % (host, s_ds), w), _(u"KOPIA %s") % t_ds), inner))
-        for m, s, t in rows:
-            out.append(u"%s %s │ %s %s" % (m, snap_cell(s, w, now), m if t else " ", snap_cell(t, w, now)))
-    else:
-        show_t = bool(t_ds) and side == 1
-        w = inner - 3
-        out.append(fit(u"  %s" % ((_(u"KOPIA %s") % t_ds) if show_t else (_(u"ŹRÓDŁO %s  %s") % (host, s_ds))), inner))
-        for m, s, t in rows:
-            x = t if show_t else s
-            if x:
-                out.append(u"%s %s" % (m, snap_cell(x, w, now)))
-    if not rows:
-        out.append(_(u"  (brak migawek)"))
-    return out
+            det.append((word, e))
+    foot = (_(u"Enter przegląda kopię   ") if has_tgt else u"") + _(u"Esc wraca")
+    child = {"name": obj["name"], "tabs": [("para", _(u"Źródło → cel"))], "ti": 0, "rows": 1,
+             "heads": [_(u"Źródło"), _(u"Cel")], "items": [{"cells": snap_pair_child(d)}]}
+    scr = render_tabbed(data, width, height - 1, now, ch, "relacje", _(u"Migawki: relacja %s, %s") % (obj["name"], side_words(obj["src"])),
+                        heads, cells, cur, foot, title, det, child, "list", 0, [], [_(u"brak migawek")],
+                        prio=[0, 1, 2, 3], flex=0)
+    # Pod oknem zostaje linia polecen i listwa klawiszy ekranu, jak pod kazdym oknem.
+    scr.lines = scr.lines[:-1] + base.lines[-2:]
+    scr.marks = {}
+    scr.bars = {0, len(scr.lines) - 1}
+    return scr
 
 
 # Nazwa okna w linii komunikatu po jego zamknieciu (window_end_message).
@@ -5321,7 +5367,7 @@ def render_kopie_tab(data, items, selix, cursor, focus, scur, snaps, snaps_err, 
             rows.append(it)
             pinned.append(_(u".. [przegląd]") + u"  " + _(u"pula spoza relacji i replik"))
             continue
-        # GRUPY jak F2 po F9: naglowek relacji z rodzajem i kierunkiem (tylko do czytania),
+        # GRUPY jak F2 (Ctrl-G): naglowek relacji z rodzajem i kierunkiem (tylko do czytania),
         # pod nim jej kopie z wcieciem. Kursor chodzi po kopiach; ccur = jego wiersz w tabeli
         # (po przypietych liniach).
         if grouped and g is not None and g is not last_g:
@@ -5391,6 +5437,9 @@ def render_kopie_tab(data, items, selix, cursor, focus, scur, snaps, snaps_err, 
     return render_tabbed(data, width, height, now, ch, "odzysk", title, heads, cells, ccur,
                          _(u"Enter/Tab do migawek") + u"  Ctrl-G " + (_(u"jedna lista") if grouped else _(u"grupuj")), det_title, det, child, focus, scur, screen_actions("odzysk", grouped=grouped),
                          prio=([0, 2, 1] if grouped else [0, 2, 4, 3, 1]),
+                         # 2026-12-01: przy 80 kolumnach znikala Kopia i zostawaly jednakowe wiersze
+                         # relacji; teraz Kopia sie skraca (od poczatku sciezki), nie odpada.
+                         flex=0 if grouped else 2, drop_first=not grouped, lcut=() if grouped else (2,),
                          pinned=pinned)
 
 
@@ -5628,7 +5677,7 @@ class UI(object):
         # F2 Przebiegi: Ctrl-W kolejka/historia (U193: F2 zawsze startuje na KOLEJCE), Ctrl-G grupy
         self.prz_done, self.prz_group = False, False
         self.prz_open = set()                         # F2: rozwiniete wiersze zbiorcze (U171, Enter)
-        self.kopie_group = False                      # F4 Kopie: F8 grupy (jak F9 na F2)
+        self.kopie_group = False                      # F4 Kopie: grupy (Ctrl-G, jak F2)
         # LINIA POLECEN (wlasciciel 2026-09-11: "chcemy moc w kazdej chwili
         # pisac komendy z palca"). Styl mc: kazdy drukowalny znak leci tu,
         # Enter wykonuje NA PIERWSZYM PLANIE (curses zawieszone), historia w
@@ -5989,8 +6038,8 @@ class UI(object):
             return False
         if self.focus == "cmd" or self.cmd:       # linia poleceń: pisanie, edycja, Enter = polecenie admina
             return True
-        # Litera bez okna i poza panelem dzieci to tekst linii poleceń ('m' w panelu działa na wierszu).
-        return len(k) == 1 and k.isprintable() and self.focus != "pairs"
+        # Litera bez okna to zawsze tekst linii poleceń.
+        return len(k) == 1 and k.isprintable()
 
     def prz_live(self):
         """F2 bez okna i z biegiem w toku: lista ma zyc (PRZ_LIVE_MS)."""
@@ -7204,22 +7253,15 @@ class UI(object):
             obj = self.window[1]
             if k in ("esc", "q"):
                 self.window, self.scroll = None, 0
-            elif k == "tab" and obj.get("dst"):
-                obj["side"] = 1 - obj.get("side", 0)
-                self.scroll = 0
             elif k == "enter" and obj.get("dst"):
                 # Przeglądaj kopię (montaż tylko do odczytu + mc) -- to samo okno co F4 Kopie,
                 # od razu na tej kopii.
                 self.window, self.scroll = None, 0
                 return self.run_dialog([self.zb(), "browse", obj["name"], "--ask", "--dataset=%s" % obj["dst"]]) or "stay"
-            elif k in ("down", "j"):
-                self.scroll += 1
-            elif k in ("up", "k"):
-                self.scroll = max(0, self.scroll - 1)
-            elif k == "pgdn":
-                self.scroll += max(1, height - 4)
-            elif k == "pgup":
-                self.scroll = max(0, self.scroll - max(1, height - 4))
+            else:
+                last, pg = max(0, obj.get("n", 0) - 1), max(1, height // 2)
+                step = {"down": 1, "j": 1, "up": -1, "k": -1, "pgdn": pg, "pgup": -pg, "home": -last, "end": last}.get(k, 0)
+                obj["cur"] = min(last, max(0, obj.get("cur", 0) + step))
             return "stay"
         if self.window and self.window[0] == "output":
             if k in ("esc", "q", "enter"):
@@ -7422,8 +7464,6 @@ class UI(object):
                     res = self.open_child(items[min(c, n - 1)])
                     if res:
                         return res
-            elif k == "m" and n and items[min(c, n - 1)].get("relname"):
-                self.open_snapshots(items[min(c, n - 1)])
             else:
                 nav = False
             if nav:
@@ -7544,31 +7584,22 @@ class UI(object):
         return None
 
     def open_snapshots(self, it):
-        """U38 (wlasciciel 2026-10-20, "cos w stylu mc, z widokiem migawek"): klawisz m na
-        parze = migawki obu stron wyrownane po GUID. Enter zostaje oknem zadania (R4-6)."""
+        """U38 (wlasciciel 2026-10-20, "cos w stylu mc, z widokiem migawek"): Enter na parze =
+        migawki obu stron wyrownane po GUID (U121, 2026-12-01: klawisz m nie dzialal -- litera
+        szla do linii polecen). Okno zadania jest w zakladce Zadania."""
         src = pair_source_dataset(it["pair"])
         d, err = run_verb(self.repo, ["pair-snapshots", it["relname"], src, "--json"])
         if not isinstance(d, dict):
             self.message = _(u"migawki pary nie do odczytania: %s") % (err or _(u"brak odpowiedzi"))
             return
-        self.window, self.scroll = ("migawki", {"name": it["relname"], "src": src, "data": d, "side": 0,
+        self.window, self.scroll = ("migawki", {"name": it["relname"], "src": src, "data": d, "cur": 0, "n": len(snap_pair_rows(d)),
                                                 "dst": (d.get("target") or {}).get("dataset") or ""}), 0
 
     def open_child(self, it):
-        """Enter na dziecku: para relacji -> okno jej zadania (config, cron), zadanie ->
+        """Enter na dziecku: para relacji -> migawki obu stron, zadanie ->
         okno zadania, dataset odzysku -> okna Przywroc, reszta -> panel jako okno."""
-        if it.get("pair") is not None:
-            j = it["pair"].get("job")
-            if j is None:
-                self.message = _(u"ten dataset jest tylko w definicji relacji, nie w cronie -- nie ma zadania do pokazania")
-                return None
-            for jr in self.jobrows:
-                if any(x is j for x in jr.get("jobs") or []):
-                    one = dict(jr)
-                    one.update({"job": j, "jobs": [j], "cnt": 1})
-                    self.window, self.scroll = ("relacja", one), 0
-                    break
-            return None
+        if it.get("pair") is not None and it.get("relname"):
+            return self.open_snapshots(it)
         if it.get("jobrow") is not None:
             self.window, self.scroll = ("relacja", it["jobrow"]), 0
             return None
@@ -7691,15 +7722,7 @@ def _ui_render(self, width, height):
                 scr, self.scroll = render_window(base, obj["title"], self.picker_lines(obj, width), obj["cur"] * per - (height - 6), width, height, self.ch,
                                                  footer=_(u"Enter wybiera   Esc wraca bez zmiany"))
         elif kind == "migawki":
-            lines = snap_pair_lines(obj["data"], width, obj.get("side", 0), int(time.time()))
-            two = bool(obj.get("dst")) and width - 4 >= 116
-            foot = _(u"Enter przegląda kopię   Esc wraca   strzałki/PgUp/PgDn przewijają")
-            if obj.get("dst") and not two:
-                foot = _(u"Tab źródło/kopia   ") + foot
-            if not obj.get("dst"):
-                foot = _(u"Esc wraca   strzałki/PgUp/PgDn przewijają")
-            scr, self.scroll = render_window(base, _(u"Migawki: relacja %s, %s") % (obj["name"], side_words(obj["src"])), lines,
-                                             self.scroll, width, height, self.ch, footer=foot)
+            scr = render_snap_pair(base, self.data, obj, width, height, now, self.ch)
         elif kind == "output":
             lines = self.output_lines(obj, width)
             # Ogon jak tail -f, dopóki admin sam nie przewinie -- także PO końcu procesu

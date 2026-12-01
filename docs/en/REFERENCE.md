@@ -136,7 +136,7 @@ run: `ZFS_TUI_LANG=pl zfs-backup gui` or `--lang=pl`.
 |---|---|
 | F1 | Help (Pomoc) |
 | F2 | Runs (Przebiegi), two views read downward from the "now" line: QUEUE (F2 opens on it): running runs above the line, upcoming runs of the next 6 h below it, nearest first; HISTORY: running runs above the line, finished runs of the last 72 h below it, newest first; a running copy or replica shows in Time how long it runs and in Data what has arrived and at what rate; an upcoming replica run while its copy is still running reads "will skip"; one relation's cron lines of one task and tier starting at most 5 min apart (the wizard spreads them over free minutes) are one row "N datasets" (Enter expands it) |
-| F3 | Relations (Relacje): Ins = new, Del = delete, Enter = open, `e` = edit inside a relation window |
+| F3 | Relations (Relacje): Ins = new, Del = delete, Enter = open, `e` = edit inside a relation window; Tab to the datasets, Enter = snapshots of both sides |
 | F4 | Copies (Kopie): Enter/Tab to the snapshots, Enter on a snapshot or F7 browses files, F9 restores |
 | F5 | Templates (Szablony) |
 | F6 | Replica (Replika) |
@@ -1206,9 +1206,11 @@ notify       = pulled
 - **Passive local copy fed by pvesr** (`local-backup --passive`, U161/U181). The snapshots arrive
   here through a `pvesr` replica, so the relation reads `/etc/pve/replication.cfg`: the monitor
   thresholds get the replica interval added (warning = threshold + interval, at least 2x the
-  interval; alarm at least 3x), and each tier's copy time moves to 10 minutes after the replica
+  interval; alarm at least 3x), and each fixed-hour copy (not the hourly one) moves to 10 minutes after the replica
   run that brings that tier's snapshot (e.g. a daily copy at 01:11 behind a `*/2:00` replica -> 02:10). A
-  copy that the shift moves past midnight also moves its day of week or month.
+  copy that the shift moves past midnight also moves its day of week or month. A later change of
+  a passive copy's hour (`set-tiers NAME --tier=T --send-schedule=...`) warns in the plan when the gap from the
+  snapshot to the copy exceeds the monitor's warning threshold (hourly, daily and weekly tiers).
 - **Active replica with `keep`, and Proxmox's own snapshots.** An active replica with `keep = N`
   keeps only its newest own snapshot on the source (`--source-keep=1`), one per medium when the
   replica has several: older ones go after a successful copy, each medium removes only the
