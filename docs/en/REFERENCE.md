@@ -132,6 +132,19 @@ commands, so everything it does can be done on the command line. The GUI starts 
 Polish: F10 Settings, item `language` (writes `[gui] language = pl` to `settings.ini`); for one
 run: `ZFS_TUI_LANG=pl zfs-backup gui` or `--lang=pl`.
 
+Run by a delegated account (`~/zfs-snapshot-all/zfs-backup.sh gui` -- the `/usr/local/bin/zfs-backup`
+shortcut points into root's checkout), the GUI shows that account's own relations, copies and jobs,
+under the account's name. A relation record is readable by the account it names, by one POSIX ACL entry on that account's UID
+(`stat` shows 0640: with an ACL the group bits are the mask; group and other stay without access).
+Where that cannot be set and read back -- no `setfacl` (deploy installs the `acl` package), a
+filesystem without POSIX ACLs (on ZFS: `acltype=posixacl`) -- the record stays root-only (0600) and
+a line on stderr says why. Group membership plays no part. The entry names a numeric UID: before
+deleting a delegated account by hand, run `deploy --leave` or a deploy first, so that a new account
+given the same UID does not inherit read access to the old records (accepted residual, Owner
+2026-12-02);
+root's records and other accounts' are not, plain `status` counts them in
+one line, `status --json` in `not_readable`. Pausing a relation, which a restore does first, still needs root.
+
 | Key | Window or action |
 |---|---|
 | F1 | Help (Pomoc) |
@@ -161,6 +174,24 @@ Details of the windows:
 - The replica wizard shows each dataset's snapshot count in the dataset tree (every family; `list-datasets --own-snapshots` gives it as `snapshots`) and, at zero, the note that a passive replica will not copy it (when its descendants have snapshots: "only descendants go" -- a recursive replica copies the descendants). The panel of the dataset under the cursor shows, besides the snapshot count, the newest snapshot: "Newest <YYYY-MM-DD HH:MM>  USED <size>  REFER <size>" (the columns named as `zfs list` names them). Its plan says how big the first copy is and how long it takes at 3 MB/s (the middle of 2.5-4 MB/s measured on an SMR disk over USB), e.g. "about 74 h (3 days)" for 800 GB, and, when the medium's pool is imported, how much is free, with `!!!` when it cannot fit. With a disk already attached it asks whether to start the first copy now (in the background, as F7).
 
 ### Replicas onto removable media
+
+**Changing a replica.** `add-replica` with the name of an existing replica changes it. Without `--replace`, every option
+the call does not give is kept from the installed section: the schedule, `--passive`/`--prefix`,
+`--exclude-family`, `--exclude-child`, `--media-guid`, `--on-insert`, `--keep`, `--vacuum`, `--raw`,
+`--notify`, `--history`, the monitor thresholds, `--fixed`/`--removable` and `--recursive`; the log
+line names the carried options (the schedule shows in the plan). `--source` and `--dst` are always given. A kept
+option tied to one the call names stays while gen-cron accepts it with the result, and is otherwise
+dropped and named in the log: `--keep` goes with `--passive`, `--vacuum` and `--exclude-family` need
+`--passive` (`--vacuum` also history all), the disk's GUIDs a removable medium. `--on-insert` is kept
+whatever the medium. Before the plan, the old section and the new one are compared field by field
+on what gen-cron reads (defaults, any-case yes/no, comments, the order of the options in 'flags'):
+any field that would change without being named refuses the edit. The install refuses too when the
+config file changed after the edit read it. `--replace` writes only what the call gives,
+apart from the schedule, which a replica keeps unless `--schedule` is given (as before): that is how
+an option is switched off from the command line, and what the GUI sends. A kept value is read the
+way gen-cron reads it; a value gen-cron would not accept, or 'flags' it cannot parse, refuses the
+edit before anything is written. When the call names none of `--exclude-child`, `--exclude-family`, `--passive`,
+`--prefix`, 'flags' are written back as they stand.
 
 A replica (`add-replica`, a `[replica:<name>]` section) copies datasets this host already holds onto
 another pool, usually a disk that gets unplugged. Every run is bracketed by `zfs-media-gate.sh`:

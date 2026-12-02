@@ -132,6 +132,18 @@ same komendy, więc wszystko, co robi, da się zrobić z linii poleceń. GUI sta
 po polsku: F10 Ustawienia, pozycja `language` (zapisuje `[gui] language = pl` w `settings.ini`);
 jednorazowo: `ZFS_TUI_LANG=pl zfs-backup gui` albo `--lang=pl`.
 
+Uruchomione z konta delegowanego (`~/zfs-snapshot-all/zfs-backup.sh gui` -- skrót
+`/usr/local/bin/zfs-backup` prowadzi do checkoutu roota) GUI pokazuje relacje, kopie i zadania tego
+konta, podpisane jego nazwą. Rekord relacji może czytać konto, które ten rekord wskazuje, przez jeden wpis POSIX ACL na UID
+tego konta (`stat` pokazuje 0640: przy ACL bity grupy to maska; grupa i pozostali nie mają dostępu).
+Gdy tego wpisu nie da się ustawić i odczytać -- brak `setfacl` (deploy instaluje pakiet `acl`),
+system plików bez POSIX ACL (na ZFS: `acltype=posixacl`) -- rekord zostaje tylko dla roota (0600),
+a wiersz na stderr podaje powód. Przynależność do grup nie ma znaczenia. Wpis wskazuje numer UID:
+przed ręcznym usunięciem konta delegowanego najpierw `deploy --leave` albo deploy, żeby nowe konto
+z tym samym UID nie dostało odczytu starych rekordów (przyjęte ryzyko, właściciel 2026-12-02); rekordów roota i innych kont nie, zwykły `status` liczy je w jednym
+wierszu, `status --json` w polu `not_readable`. Pauza
+relacji, od której zaczyna się odzysk, nadal wymaga roota.
+
 | Klawisz | Okno lub akcja |
 |---|---|
 | F1 | Pomoc |
@@ -161,6 +173,24 @@ Szczegóły okien:
 - Kreator repliki pokazuje w drzewie datasetów liczbę migawek każdego datasetu (wszystkie rodziny; daje ją `list-datasets --own-snapshots` jako `snapshots`), a przy zerze uwagę, że replika pasywna go nie skopiuje (gdy jego potomne mają migawki: „pójdą tylko potomne” -- replika rekursywna kopiuje potomne). Panel datasetu pod kursorem pokazuje poza liczbą migawek także najnowszą: „Ostatnia <RRRR-MM-DD GG:MM>  USED <rozmiar>  REFER <rozmiar>” (kolumny nazwane jak w `zfs list`). Jego plan mówi, jak duża będzie pierwsza kopia i ile potrwa przy 3 MB/s (środek pomiaru 2,5-4 MB/s na dysku SMR przez USB), np. „około 74 h (3 dni)” dla 800 GB, a przy zaimportowanej puli nośnika ile jest wolnego, z `!!!`, gdy się nie zmieści. Przy dysku już podłączonym pyta, czy zacząć pierwszą kopię teraz (w tle, jak F7).
 
 ### Repliki na nośnikach wymiennych
+
+**Zmiana repliki.** `add-replica` z nazwą istniejącej repliki ją zmienia. Bez `--replace` każda opcja, której
+wywołanie nie podaje, zostaje z zainstalowanej sekcji: harmonogram, `--passive`/`--prefix`,
+`--exclude-family`, `--exclude-child`, `--media-guid`, `--on-insert`, `--keep`, `--vacuum`, `--raw`,
+`--notify`, `--history`, progi monitora, `--fixed`/`--removable` i `--recursive`; wiersz dziennika
+wymienia zachowane opcje (harmonogram widać w planie). `--source` i `--dst` podaje się zawsze. Zachowana
+opcja związana z podaną zostaje, jeśli gen-cron przyjmuje ją z wynikiem, a inaczej znika i dziennik
+ją wymienia: `--keep` znika przy `--passive`, `--vacuum` i `--exclude-family` wymagają `--passive`
+(`--vacuum` także historii all), GUID-y dysku nośnika wymiennego. `--on-insert` zostaje niezależnie
+od nośnika. Przed planem stara i nowa sekcja są porównywane pole po polu według tego, co czyta
+gen-cron (wartości domyślne, yes/no dowolną wielkością liter, komentarze, kolejność opcji w `flags`):
+pole, które zmieniłoby się bez podania, kończy edycję odmową. Instalacja też odmawia, gdy plik
+konfiguracji zmienił się po odczycie przez edycję. `--replace` zapisuje tylko to, co podano,
+poza harmonogramem, który replika zachowuje, dopóki nie poda się `--schedule` (jak dotąd). Tak
+wyłącza się opcję z linii poleceń, a GUI zawsze wysyła `--replace`. Zachowaną wartość edycja czyta
+tak jak gen-cron; wartość, której gen-cron by nie przyjął, albo `flags`, których nie umie rozebrać,
+kończą edycję odmową, zanim cokolwiek zostanie zapisane. Gdy wywołanie nie podaje żadnej z `--exclude-child`,
+`--exclude-family`, `--passive`, `--prefix`, `flags` wracają dosłownie.
 
 Replika (`add-replica`, sekcja `[replica:<nazwa>]`) kopiuje datasety, które ten host już ma, na inną
 pulę, zwykle na dysk, który się wypina. Każdy przebieg jest objęty klamrą `zfs-media-gate.sh`:

@@ -248,6 +248,130 @@ record_get() {   # <file> <FIELD> [default]  -> stdout. Last assignment wins; de
     printf '%s' "$_rg_val"
 }
 
+# WHO MAY READ A RELATIONSHIP RECORD (owner note #70, 2026-12-02: the GUI run by
+# the delegated account must show its relations; Owner 2026-12-02: by ACL).
+# REV-20261202-B03 round 3 (design 6cbd476f, ruling ACCEPTED-WITH-CHANGE):
+#
+#   a record is owned by root, group::--- and other::---, and carries at most ONE
+#   named entry, user:<UID of its LOCAL_USER>:r--, with mask::r-- -- stat then
+#   reports 0640, because with an ACL the group-class bits ARE the mask. No named
+#   group, no second user. Group membership plays no part.
+#
+# Anything else -- no setfacl, a filesystem without POSIX ACLs (ZFS: acltype=
+# posixacl), an account with no UID here, a read-back that is not exactly that --
+# leaves the record root-only, and root-only is VERIFIED (owner, mode, ACL entries),
+# not assumed; what cannot even be proved root-only returns 1 and is not published.
+# A record holds no secret -- the pairing keys are separate files -- but each
+# account reads only its own records, not the others'.
+#
+# The file is pinned by an open descriptor: LOCAL_USER is read from it and every
+# chown/chmod/setfacl/getfacl/stat goes through /proc/$BASHPID/fd/N, so a rename between
+# the read and the grant cannot carry the grant onto another version. Writers
+# protect the new file BEFORE they publish it (record_publish), so nobody meets an
+# unprotected record; the in-place form is for the migration (record_protect_all).
+# Root's records, and a record whose account does not exist here, stay root-only.
+record_protect() {   # <record file> -> 0 = as intended (granted, or root-only with the reason on stderr); 1 = not even root-only proved
+    local _rp_f="$1" _rp_fd _rp_p _rp_u _rp_id="" _rp_why="" _rp_rc=0
+    exec {_rp_fd}<"$_rp_f" || return 1
+    # $BASHPID, not $$: in a subshell (`$(record_protect_all ...)`, `( ... )`) the
+    # descriptor belongs to the subshell. No pinned path = no grant on a guess.
+    _rp_p="/proc/$BASHPID/fd/$_rp_fd"
+    if [ ! -r "$_rp_p" ]; then
+        exec {_rp_fd}<&-
+        printf 'record %s: cannot pin it by descriptor (/proc) -- not protected\n' "$_rp_f" >&2
+        return 1
+    fi
+    _rp_u=$(record_get "$_rp_p" LOCAL_USER 2>/dev/null)
+    [ "$(id -u)" != 0 ] || chown root:root "$_rp_p" 2>/dev/null || _rp_rc=1
+    chmod 0600 "$_rp_p" 2>/dev/null || _rp_rc=1
+    ! command -v setfacl >/dev/null 2>&1 || setfacl -b "$_rp_p" 2>/dev/null || :
+    if [ "$_rp_rc" = 0 ] && [ -n "$_rp_u" ] && [ "$_rp_u" != root ]; then
+        _rp_id=$(id -u "$_rp_u" 2>/dev/null) || _rp_id=""
+        case "$_rp_id" in
+            ''|*[!0-9]*|0) _rp_id=""; _rp_why="account $_rp_u has no user id on this host" ;;
+        esac
+        [ -n "$_rp_why" ] || command -v setfacl >/dev/null 2>&1 \
+            || _rp_why="setfacl is missing (install the 'acl' package)"
+        [ -n "$_rp_why" ] || setfacl -m "u:$_rp_id:r,m::r" "$_rp_p" 2>/dev/null \
+            || _rp_why="setfacl refused -- the filesystem takes no POSIX ACL (on ZFS: zfs set acltype=posixacl)"
+        [ -n "$_rp_why" ] || record_access_is "$_rp_p" "$_rp_id" \
+            || _rp_why="the ACL read back is not exactly user:$_rp_id:r-- with mask::r--"
+        if [ -z "$_rp_why" ]; then exec {_rp_fd}<&-; return 0; fi
+        # Failure cleanup: back to root-only, then prove it.
+        ! command -v setfacl >/dev/null 2>&1 || setfacl -b "$_rp_p" 2>/dev/null || :
+        chmod 0600 "$_rp_p" 2>/dev/null || :
+        printf 'record %s stays root-only, %s cannot read it: %s\n' "$_rp_f" "$_rp_u" "$_rp_why" >&2
+    fi
+    if [ "$_rp_rc" != 0 ] || ! record_access_is "$_rp_p" ""; then
+        printf 'record %s: root-only access could not be verified -- not published\n' "$_rp_f" >&2
+        _rp_rc=1
+    fi
+    exec {_rp_fd}<&-
+    return "$_rp_rc"
+}
+
+# The access check itself: <path> <uid> = exactly the one grant above; <path> ""
+# = root-only (0600, no ACL entry beyond the three base ones). The owner is checked
+# when running as root (only root writes records); getfacl is needed to prove a
+# grant, and without it root-only is proved by mode and by ls showing no '+'.
+record_access_is() {   # <path> <uid or ""> -> 0/1
+    local _ra_p="$1" _ra_id="$2" _ra_want _ra_got
+    if [ "$(id -u)" = 0 ]; then
+        [ "$(stat -L -c %u "$_ra_p" 2>/dev/null)" = 0 ] || return 1
+    fi
+    if [ -n "$_ra_id" ]; then
+        [ "$(stat -L -c %a "$_ra_p" 2>/dev/null)" = 640 ] || return 1
+        _ra_want=$(printf '%s\n' "user::rw-" "user:$_ra_id:r--" "group::---" "mask::r--" "other::---" | LC_ALL=C sort)
+    else
+        [ "$(stat -L -c %a "$_ra_p" 2>/dev/null)" = 600 ] || return 1
+        _ra_want=$(printf '%s\n' "user::rw-" "group::---" "other::---" | LC_ALL=C sort)
+    fi
+    if command -v getfacl >/dev/null 2>&1; then
+        _ra_got=$(getfacl -n -c -- "$_ra_p" 2>/dev/null | sed 's/[[:space:]]*#.*//' | grep -v '^$' | LC_ALL=C sort) || return 1
+        [ "$_ra_got" = "$_ra_want" ]
+    else
+        [ -z "$_ra_id" ] || return 1
+        case "$(ls -lLd -- "$_ra_p" 2>/dev/null | cut -c11)" in '+') return 1 ;; esac
+        return 0
+    fi
+}
+
+# A new record version: protected while it is still the temporary file, then moved
+# into place (a rename keeps the inode, so the ACL travels with it). A temporary
+# that cannot be proved root-only is removed, never published.
+record_publish() {   # <tmp> <record> -> 0, or 1 (tmp removed)
+    record_protect "$1" || { rm -f "$1"; return 1; }
+    mv -f "$1" "$2" || { rm -f "$1"; return 1; }
+}
+
+# The temporary a writer redirects into, created 0600 BEFORE anything is written,
+# whatever the caller's umask: `} > "$(record_tmp "$f.new")"`. Prints the path, or
+# nothing (the redirection then fails and the write with it).
+record_tmp() {   # <path> -> stdout: path
+    rm -f "$1" 2>/dev/null || return 1
+    # umask, and chmod at once: a default ACL on the directory would override the umask.
+    ( umask 077 && : > "$1" ) && chmod 0600 "$1" || return 1
+    ! command -v setfacl >/dev/null 2>&1 || setfacl -b "$1" 2>/dev/null || :
+    printf '%s' "$1"
+}
+
+# The same rule over every record in a directory, in place; prints how many changed
+# owner, mode or ACL. For the records written before this (deploy.sh) -- including
+# the rounds 1-2 group grant, which this drops.
+record_protect_all() {   # <dir> -> stdout: count changed
+    local _rpa_d="$1" _rpa_f _rpa_was _rpa_n=0
+    # *.conf*: the records, and their archives (.conf.removed-<ts>) and leftovers
+    # (.conf.new) -- an older grant on those must go as well.
+    for _rpa_f in "$_rpa_d"/*.conf "$_rpa_d"/*.conf.*; do
+        [ -f "$_rpa_f" ] || continue
+        _rpa_was=$(record_access_state "$_rpa_f")
+        record_protect "$_rpa_f" || continue
+        [ "$(record_access_state "$_rpa_f")" = "$_rpa_was" ] || _rpa_n=$((_rpa_n + 1))
+    done
+    printf '%s' "$_rpa_n"
+}
+record_access_state() { stat -c '%u %g %a' "$1" 2>/dev/null; getfacl -n -c -- "$1" 2>/dev/null; }
+
 # Returns 1 when the file cannot be read and 2 when it is not a record: a line
 # that is neither blank, a comment nor KEY=value, or a value with an unclosed
 # quote. Fields before the bad line are already assigned by then, which is
