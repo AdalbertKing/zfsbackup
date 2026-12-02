@@ -262,6 +262,68 @@ $(Tv 'Pule tutaj: $POOLS' '$POOLS' "$(zpool list -H -o name 2>/dev/null | tr '\n
             EXIST=()
             for o in "${ONTO[@]}"; do zfs list -H -o name -- "$o" >/dev/null 2>&1 && EXIST+=("$o"); done
             OVERWRITE=0
+            # B01 (lab pve10 2026-12-02): "Nadpisz" przy celu BEZ wspólnej migawki z kopią
+            # (po GUID) kończyło się odmową silnika (restore_replace_pair: full-absent/full-live,
+            # "no common base proven by GUID"). Okno sprawdza to samo przed obietnicą: każda para
+            # dataset kopii -> istniejący dataset celu, migawki kopii do granicy --at.
+            # REV-20261202-B01 B3: nieudany odczyt to "nie wiem" (NOINV), nie brak bazy ani baza.
+            NOBASE=(); NOINV=()
+            if [ "${#EXIST[@]}" -gt 0 ]; then
+                _cut=""; [ -n "$AT" ] && _cut="$(date -d "$AT" +%s 2>/dev/null)"
+                [ -n "$AT" ] && [ -z "$_cut" ] && NOINV=("${EXIST[@]}")
+                for ((i = 0; i < ${#ONTO[@]}; i++)); do
+                    [ "${#NOINV[@]}" -eq 0 ] || break
+                    zfs list -H -o name -- "${ONTO[$i]}" >/dev/null 2>&1 || continue
+                    if ! zfs list -H -p -t snapshot -o name,guid,creation -r -- "${FROM[$i]}" >"$TMPD/nb-copy.tsv" 2>/dev/null \
+                        || ! zfs list -H -p -t snapshot -o name,guid,creation -r -- "${ONTO[$i]}" >"$TMPD/nb-dst.tsv" 2>/dev/null \
+                        || ! zfs list -H -o name -r -- "${ONTO[$i]}" >"$TMPD/nb-dstds.txt" 2>/dev/null; then
+                        NOINV+=("${ONTO[$i]}"); continue
+                    fi
+                    if ! "$PY" - "${FROM[$i]}" "${ONTO[$i]}" "$_cut" "$TMPD/nb-copy.tsv" "$TMPD/nb-dst.tsv" "$TMPD/nb-dstds.txt" >"$TMPD/nb-out.txt" 2>/dev/null <<'PYEOF'
+import sys
+src, dst, cut, fc, fd, fn = sys.argv[1:7]
+def load(path, base, limit):
+    out = {}
+    for l in open(path, encoding="utf-8", errors="replace"):
+        f = l.rstrip("\r\n").split("\t")
+        if len(f) < 3 or "@" not in f[0]:
+            continue
+        if limit and f[2].isdigit() and int(f[2]) > int(limit):
+            continue
+        out.setdefault(f[0].split("@", 1)[0][len(base):], set()).add(f[1])
+    return out
+cs, ts = load(fc, src, cut), load(fd, dst, "")
+for l in open(fn, encoding="utf-8", errors="replace"):   # dataset celu BEZ migawek: tez brak bazy
+    n = l.rstrip("\r\n")
+    if n == dst or n.startswith(dst + "/"):
+        ts.setdefault(n[len(dst):], set())
+for rel in sorted(ts):
+    if rel in cs and not (cs[rel] & ts[rel]):
+        print(dst + rel)
+PYEOF
+                    then
+                        NOINV+=("${ONTO[$i]}"); continue
+                    fi
+                    while IFS= read -r _nb; do [ -n "$_nb" ] && NOBASE+=("$_nb"); done < <(tr -d '\r' <"$TMPD/nb-out.txt")
+                done
+            fi
+            if [ "${#NOINV[@]}" -gt 0 ]; then
+                txt="$(T 'Nie udało się odczytać migawek kopii albo celu -- nie wiadomo, czy mają wspólną migawkę:')"
+                for o in "${NOINV[@]}"; do txt+=$'\n'"  $o"; done
+                txt+=$'\n\n'"$(T 'Nic nie zostało zmienione. Sprawdź zfs list -t snapshot na kopii i na celu, albo podaj inną nazwę.')"
+                geom
+                wt --title "$(T 'Przywróć z dysku: cel istnieje')" --msgbox "$txt" "$(fit $((${#NOINV[@]} + 7)))" "$W"
+                continue
+            fi
+            if [ "${#NOBASE[@]}" -gt 0 ]; then
+                txt="$(T 'Te cele istnieją i nie mają z kopią żadnej wspólnej migawki (po GUID) -- nadpisać ich nie można, polecenie odmówi:')"
+                for o in "${NOBASE[@]}"; do txt+=$'\n'"  $o"; done
+                txt+=$'\n\n'"$(T 'Podaj inną nazwę albo najpierw usuń cel (gdy nic w nim nie jest potrzebne):')"
+                txt+=$'\n'"  zfs destroy -r ${NOBASE[0]}"
+                geom
+                wt --title "$(T 'Przywróć z dysku: cel istnieje')" --msgbox "$txt" "$(fit $((${#NOBASE[@]} + 7)))" "$W"
+                continue
+            fi
             if [ "${#EXIST[@]}" -gt 0 ]; then
                 txt="$(T 'Te cele JUŻ ISTNIEJĄ na tym hoście:')"
                 for o in "${EXIST[@]}"; do txt+=$'\n'"  $o"; done
@@ -306,7 +368,7 @@ $(T 'Otwórz go strzałką → i zaznacz te datasety.')" "$(fit 12)" "$W"
                 idx="$AUTO_IDX"
             else
                 # z dysku jedzie całe drzewo pod każdym zaznaczonym (restore --from-copy)
-                _all=(); while IFS= read -r _d; do _all+=("$_d"); done < <(zfs list -H -o name -r -- "${FROM[@]}" 2>/dev/null | tr -d '')
+                _all=(); while IFS= read -r _d; do _all+=("$_d"); done < <(zfs list -H -o name -r -- "${FROM[@]}" 2>/dev/null | tr -d '\r')
                 [ "${#_all[@]}" -gt 0 ] || _all=("${FROM[@]}")
                 snap_pick "$(T 'Przywróć z dysku: z kiedy?')" "${FROM[0]}" "$(( ${idx:-0} < ${#PT_TIME[@]} ? ${idx:-0} : 0 ))" \
                     "$(Tv 'Migawki $DS (zfs list -t snapshot), najnowsza na górze.' '$DS' "${FROM[0]}")" "${_all[@]}" || { step=1; continue; }
@@ -676,6 +738,42 @@ PYEOF
                 echo "$(Tv 'Dokąd:  NA MIEJSCE na $TARGET -- NADPISUJE' '$TARGET' "$TARGET_DISP")"
             fi
             snap_summary "${SEL[0]}"
+            if [ "$DEST" = miejsce ]; then
+                # B01 (lab pve10 2026-12-02): okno mówiło tylko "NADPISUJE"; co ginie, było dopiero
+                # w logu silnika ("Whatever came after it on the source is destroyed", "the next run
+                # ... discards them on the copy"), a ekran po udanym biegu znika od razu.
+                echo
+                echo "$(T 'Co zginie:')"
+                echo "$(T '  na źródle: wszystko, co powstało po wybranej migawce (nowsze migawki i zmiany danych);')"
+                echo "$(T '  gdy źródło nie ma z kopią wspólnej migawki -- cały dataset, z historią.')"
+                _cut=""; [ -n "$AT" ] && _cut="$(date -d "$AT" +%s 2>/dev/null)"
+                # REV-20261202-B01 B2: nieudany odczyt (albo brak granicy czasu) to "nie wiadomo",
+                # nigdy "nic" -- zero mówimy tylko, gdy KAŻDY dataset został odczytany.
+                _nc=0; _nl=(); _nu=()
+                for d in "${SEL[@]}"; do
+                    [ -n "$AT" ] || break      # najnowsza migawka: nowszych nie ma z definicji
+                    if [ -z "$_cut" ] || ! _o="$(zfs list -H -p -t snapshot -o name,creation -s creation -d 1 -- "$d" 2>/dev/null)"; then
+                        _nu+=("$d"); continue
+                    fi
+                    _r="$(printf '%s\n' "$_o" | tr -d '\r' \
+                          | awk -F'\t' -v c="$_cut" '$2 ~ /^[0-9]+$/ && ($2+0) > (c+0) { n++; last = $1 } END { if (n) printf "%d\t%s", n, last }')"
+                    [ -n "$_r" ] || continue
+                    _nc=$((_nc + ${_r%%$'\t'*})); _l="${_r#*$'\t'}"; _nl+=("    $d: ${_r%%$'\t'*} (… @${_l#*@})")
+                done
+                if [ "${#_nu[@]}" -gt 0 ]; then
+                    echo "$(T '  na kopii: NIE WIADOMO -- nie odczytano migawek (sprawdź zfs list -t snapshot przed zatwierdzeniem):')"
+                    for o in "${_nu[@]:0:5}"; do echo "    $o"; done
+                    [ "${#_nu[@]}" -gt 5 ] && echo "    $(Tv '… i $N dalszych datasetów' '$N' "$(( ${#_nu[@]} - 5 ))")"
+                fi
+                if [ "$_nc" -gt 0 ]; then
+                    echo "$(Tv '  na kopii: $N nowszych migawek -- następny bieg relacji je skasuje (kopia idzie za źródłem):' '$N' "$_nc")"
+                    for o in "${_nl[@]:0:5}"; do echo "$o"; done
+                    [ "${#_nl[@]}" -gt 5 ] && echo "    $(Tv '… i $N dalszych datasetów' '$N' "$(( ${#_nl[@]} - 5 ))")"
+                    echo "$(T '  Któraś potrzebna? Najpierw przywróć ją obok oryginału.')"
+                elif [ "${#_nu[@]}" -eq 0 ]; then
+                    echo "$(T '  na kopii: nic -- nie ma migawek nowszych od wybranej.')"
+                fi
+            fi
             echo
             echo "$(T 'Polecenie:')"
             echo "  $CMDTXT"

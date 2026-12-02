@@ -2282,5 +2282,18 @@
 "kolejka": "queue",
 "pominie": "will skip",
 "pokaż wykonane": "show past",
-"<nowy dziennik tego biegu>": "<this run's new log>"
+"<nowy dziennik tego biegu>": "<this run's new log>",
+"nie odczytano datasetów: %s": "could not read the datasets: %s",
+"Te cele istnieją i nie mają z kopią żadnej wspólnej migawki (po GUID) -- nadpisać ich nie można, polecenie odmówi:": "These destinations exist and share no snapshot with the copy (by GUID) -- they cannot be overwritten, the command would refuse:",
+"Podaj inną nazwę albo najpierw usuń cel (gdy nic w nim nie jest potrzebne):": "Give another name, or first remove the destination (when nothing in it is needed):",
+"Co zginie:": "What is lost:",
+"  na źródle: wszystko, co powstało po wybranej migawce (nowsze migawki i zmiany danych);": "  on the source: everything made after the chosen snapshot (newer snapshots and data changes);",
+"  gdy źródło nie ma z kopią wspólnej migawki -- cały dataset, z historią.": "  when the source shares no snapshot with the copy -- the whole dataset, with its history.",
+"  na kopii: $N nowszych migawek -- następny bieg relacji je skasuje (kopia idzie za źródłem):": "  on the copy: $N newer snapshot(s) -- the relation's next run deletes them (the copy follows its source):",
+"… i $N dalszych datasetów": "… and $N more dataset(s)",
+"  Któraś potrzebna? Najpierw przywróć ją obok oryginału.": "  One of them needed? Restore it alongside the original first.",
+"  na kopii: nic -- nie ma migawek nowszych od wybranej.": "  on the copy: nothing -- no snapshot is newer than the chosen one.",
+"Nie udało się odczytać migawek kopii albo celu -- nie wiadomo, czy mają wspólną migawkę:": "Could not read the snapshots of the copy or of the destination -- unknown whether they share a snapshot:",
+"Nic nie zostało zmienione. Sprawdź zfs list -t snapshot na kopii i na celu, albo podaj inną nazwę.": "Nothing was changed. Check zfs list -t snapshot on the copy and on the destination, or give another name.",
+"  na kopii: NIE WIADOMO -- nie odczytano migawek (sprawdź zfs list -t snapshot przed zatwierdzeniem):": "  on the copy: UNKNOWN -- snapshots not read (check zfs list -t snapshot before confirming):"
 }
