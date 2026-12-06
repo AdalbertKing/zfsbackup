@@ -6,6 +6,317 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.44] — 2026-12-06
+
+### Report noise (owner #103, #104, 2026-12-04)
+
+- The statistics page lists a state that repeats as **one row**: events of one job, one severity
+  and the same last line (digits aside) show the count, the first and the last time, and the last
+  line (`68× -- ostatnio: ...`). A new replica gave 68 identical rows in one report (#103).
+- A replica that has never been copied is no longer a WARNING from its first minute. The monitor
+  remembers when it first watched it (`<label>.watched-since` in the media state directory) and
+  applies the same `--warn`/`--crit` to that age: OK "no copy yet" until warn, then WARNING, then
+  CRITICAL. `remove-replica` deletes the record. If the state directory cannot be written, the old
+  answer stays: WARNING at once (#104).
+- "ostatni błąd" of a replica names the cause, not the media gate's `exported '<pool>' -- the disk
+  can be unplugged.` that follows a failed copy too; snapget's "No matching family" counts as a
+  cause (#102).
+- A host whose logs begin inside the report window (set up a few days ago) is judged by the history
+  it has: a weekly tier is not "bez biegu w oknie" before the host has a week of logs (#105), and
+  the footer reads `(41 h; logi od 03.12 13:00)` instead of the nominal `(7 dni)` (#106). The
+  limit is plain: on such a host a missed weekly run shows only once a week of logs exists.
+- A new replica's first run no longer ends rc=1 when a source has no snapshot yet: the copy
+  had nothing to send, the medium dataset did not exist, and the keep/vacuum prune failed on
+  the listing. `delsnaps.sh -A` skips an absent dataset (ZFS's own "dataset does not exist");
+  gen-cron gives it to a replica's medium prune. Existing crontabs keep their lines until
+  regenerated -- the case only arises before a replica's first copy (#99).
+- A replica run no longer leaves `<label>.running` behind with the pid of a process long gone. The
+  cron line runs attach and detach under different subshells, so detach never recognised the
+  record as its own; it now removes the record when it is its own or its run has ended, under
+  attach's lock. A live run's record stays. A leftover from an older package goes with the next
+  run's detach (#107).
+
+### Audit 2026-12-04
+
+- **Reviewer's round on the audit packages** (A-B51, A-B54, A-B56, A-B69, A-B75, A-B76, A-B77).
+  - A config's `-O` (in `flags` and in `ssh_flags`) may set only `HostKeyAlias`,
+    `GlobalKnownHostsFile=/dev/null`, `CheckHostIP` and connection tuning (`ConnectTimeout`,
+    `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `ControlMaster`,
+    `ControlPersist`, `IPQoS`, `AddressFamily`, `Port`, `Compression`). The engines put `-O` first
+    and ssh keeps the first value, so `-O StrictHostKeyChecking=no` switched off the pinned host
+    key, and `ProxyCommand` ran a command. Installing such a config is now refused by name.
+  - The engine options in a cron line reach the engine as the words gen-cron checked. Outside an
+    `-X` pattern a word may use only letters, digits and `. _ / @ : = , + -`, so a quoted or escaped
+    option letter (`'-O' StrictHostKeyChecking=no`) is refused. An `-X` pattern keeps its regular
+    expression (`-swap$`); one with a character the shell would read is written into the line
+    double-quoted, so the shell no longer expands a glob in it. A pattern with `'` or `%` is refused.
+    A line whose words are all plain is unchanged.
+  - A remote restore that rolls the target back checks every dataset first: its base snapshot must
+    be the copy's (same GUID), otherwise nothing is rolled back. What the rollback destroys
+    (`--check` and the run) now includes bookmarks and a snapshot made in the same second as the
+    base, and only datasets that are really rolled back. A failed read of the target is a refusal,
+    never "no common base" (which led to a full replace).
+  - `restore --from-copy --overwrite` onto a guest-disk name (`vm-N-disk-M`, `subvol-N-disk-M`):
+    `qm`/`pct` missing from PATH passes only on a host with no Proxmox VE on disk; a guest that no
+    node defines passes only when this node's own directory in `/etc/pve/nodes` is there. Both also
+    need no process of that guest on this host. Otherwise the restore is refused.
+  - A recursive copy proves each child by GUID: a child whose snapshot has the right name and
+    another GUID fails the run instead of passing.
+  - `/etc/zfs-alert.conf`: an empty value (`ZFS_X=`) stays empty; it was read as `0`.
+  - The engines' once-per-run warning about a snapshot name with a space uses the run's own
+    private temporary file.
+
+- **Audit stage 5: restore --check, and an import without a table** (A-R2c, A-R2d, A-R2e, A-T3b,
+  A-T4, A-T5; A-B77).
+  - `restore --from-copy ... --check` and `restore --snapshot ... --check` refuse before anything.
+    `--check` is the pre-flight of a relationship-addressed restore; these two forms ignored it and
+    ran: an overwrite, a restore into the restore namespace (A-R2c).
+  - When the target cannot be read (ssh down, a failed `zfs list`), the pre-flight says it could
+    not tell what the rollback destroys, and refuses. It used to say "destroyed on the target: no
+    snapshot" in the verdict and in the GUI's question (A-R2d).
+  - `import-relation` refuses a file whose relationship has no template and no `[relation:]`
+    block, with nothing imported. Before, add-client took the `default` template: other tiers and
+    retention than the relationship had (A-T3b).
+  - An import of a relationship without a template, created from `default` and then given the
+    file's table, failed when `default` had a tier the table did not: that tier's start stayed in
+    the block, gen-cron refused it, and the relationship was left on `default`'s numbers. Only the
+    starts of the file's tiers are kept now (A-T3b).
+  - A test of the engine's own `--check` (an older common base, the snapshots that go, a dataset
+    left alone), and of set-tiers -> export -> import keeping the tier table (A-R2e, A-T3b).
+  - The new-relation wizard's "half created" window says, when the wizard still had to apply its
+    tier table (Manual, source retention, short retention), that the relation now runs on the
+    base template's numbers, not on that table, and that Undo or Retry is the way on (A-T4; the
+    one-write wizard is for 1.1).
+  - The template lists in the GUI no longer hide names with `-src-` in them, and a relationship's
+    edit no longer removes `relacja-<NAME>-src-...` templates. Nothing has written such a
+    template since A-B65 (the source-retention window passes `--src-tier` options instead), and
+    none was found on the production hosts read (A-T5).
+
+- **Section 5: the owner's decisions** (S7, M4, M5; A-B76).
+  - The guard that stops two accounts from installing the same jobs now treats the same job at
+    another time as the same job (relation, tier and kind from the job's label, the engine, and the
+    datasets). Before, a copy at :31 under root and at :45 under the delegated account were both
+    installed and ran twice an hour. The migration still compares whole lines (S7).
+  - `status <relation>` of a local relation lists `#tgt-` bookmarks on its sources that match no
+    snapshot of its copies, with a warning that they may belong to a copy made from another host.
+    Nothing is removed and no removal command is given (M4).
+  - A hand-made snapshot whose name has a space or a tab (`@przed aktualizacja`) is skipped by the engines,
+    with one warning per dataset per run: it is never a base, a point or a mirror deletion, and an
+    incremental still carries it. Before, when it was the newest point, the copy failed (M5).
+
+- **Section 5: what stages 2 and 3 left open** (D1-D4, D6, R3, R4, R5, R9, S7, S9, M3, W5; A-B75).
+  - `activate-client` no longer runs each source's copy job at once: the first copy is the first
+    cron run (the owner's decision of 2026-11-01). Until then the monitor says WAITING (D1).
+  - `/etc/zfs-alert.conf` is read as data: `ZFS_*=value` lines only (quotes, `export` and a trailing
+    comment allowed). It was sourced, so any line in it ran as root in every alert script (D2).
+  - `restore` refuses the colon spelling (`RELATION:DATASET`, `FROM:ds TO:ds2`), retired on
+    2026-08-30, and names `--target` / `--onto` (D3). A restore with no point named picks the newest
+    by creation time; two snapshots sharing it is a tie that refuses, as under `--at` (R9). A
+    `restore` with no relation, `--plan` or `--snapshot` names the recovery command (R5).
+  - A delegated account's cron lines log to `$HOME/cron.log` when no `cron_log` is set; root keeps
+    `/root/scripts/cron.log` (D6). The local-backup preview says "target X is in the same pool as
+    source Y" (D4).
+  - `status` with no argument lists every restore grant still outstanding on this machine, with the
+    command that takes it back (R3). `move-to-client` run again after a completed move ends with
+    "nothing to do" and rc 0 (R4).
+  - gen-cron's loose-lines check sees `snapget.sh` lines too (S7). A comment inside the managed
+    block is kept, not removed as a loose copy (S9).
+  - A failed or empty ssh read in the loopback check stops that dataset's transfer; before, it
+    passed as "another machine" and was cached (M3).
+  - A guest frozen on this host is thawed by a detached watcher when the run dies with `kill -9`
+    or by the OOM killer, or after `QUIESCE_LOCAL_DEADMAN` seconds (default 120). Before, only the
+    exit trap thawed it (W5).
+  - Not changed, waiting for the owner: S8 (WAITING without the date of the first run), M4
+    (pruning orphaned bookmarks), M5 (what to do with a snapshot name containing a space), and the
+    second half of S7 (the install guard comparing job identity instead of line text).
+
+- **Warnings that went nowhere, rows that hid a difference, tests that ran** (A-W3b, S&M-1, S3;
+  R1, R7, R8, S1, W4, D5; A-B74).
+  - A job that ends with exit 8 (snapshots taken without quiescing the guest) and has no executable
+    warnings script writes `zfs-job: WARNING NOT SENT -- ...` to its log and to syslog
+    (`user.warning`); before, only the END marker recorded it (A-W3b).
+  - The digest's events table: a row whose lines differ in more than a time, a date, a duration or an
+    `age=` / `since=` / `took=`-like value shows the first line too (`3× -- ostatnio: <last>; pierwszy: <first>`); before, two failures of
+    one job on different disks showed only the last (S&M-1).
+  - Reference: under `-r` there is no bookmark to fall back on, so after a long break `zfs recv -F`
+    discards the target's newer snapshots; `--recursive=flat` keeps bookmarks (S3).
+  - `zfs-restore.sh`: the remote and local rewind loops of `restore_one` are functions of their own
+    (`restore_remote_rewind`, `restore_local_rewind`), so the tests run them instead of grepping
+    their text. No change in behaviour.
+- **A template is applied only when someone chooses it** (B6, A-T2, B4, B5, B10, B11, B12; A-B73;
+  A-T5 and B8 still open).
+  - `edit-relation NAME` needs `--profile=TEMPLATE` for every kind of relationship (copy, local,
+    snapshots only). Before, without it, the relationship was rebuilt from the template named in
+    its record, which only says what the relationship was created from. The record's source
+    template is not passed on either: without `--source-profile` the source side gets no template of
+    its own, which means the chosen one on both sides (B6).
+  - A dataset added to a relationship that has no dataset whose sections it could take is refused
+    with the way out (`edit-relation NAME --profile=...`); before, its sections were rendered from
+    the template named in the record (A-T2).
+  - The edit window's warning about settings that differ compares with the template chosen in the
+    window, not with the one in the record (B5). "Save as template" on a snapshot-only relationship
+    says at once that there is nothing to save, and the hint to press `s` is not shown for it (B4).
+  - Plans print `Profile: none (its own tier table)` for a relationship without a template; before,
+    the name of the profile the engine had loaded, usually `default` (B11).
+  - `import-relation` removes its helper template directory on every normal exit, a refusal included
+    (an EXIT trap; a killed process still leaves it) (B10).
+  - Commands reference: `edit-relation` needs `--profile=`, `set-tiers` leaves the relationship without
+    a template, and `save-profile --from-relation` is listed (B12).
+- **Template counter and the events table** (B9, S&M-2; A-B72).
+  - The number of relationships next to a template says "created from" ("Utworzone z" in the
+    templates list, "Utworzono z niego relacji" when deleting, `created from it:` in
+    `delete-profile`). By the rule of A-B62 the record's template name says what a relationship
+    was created from (B9).
+  - The digest's events table no longer joins a state that went away and came back into one row
+    across the gap. A row continues while its events keep their rhythm; an event more than twice
+    the row's shortest interval after the last one starts a new row (S&M-2).
+- **A template applied together with changed numbers leaves no template name** (A-T1, A-B71).
+  "Use template" with different source numbers in the same window (`edit-relation --profile=P`
+  with set-tiers words) recorded `P`, although the tiers were no longer `P`'s. Now the record names
+  no template, as after `set-tiers`, and the plan says so. Without changed numbers the name stays.
+- **Audit stage 4 corrections** (A-R7b, A-R1b, A-R2b, A-T3; A-B70).
+  - `restore --from-copy` with several pairs reports each pair's own result; after a failed pair,
+    a later pair that succeeded was reported FAILED (A-R7b).
+  - New `restore ... --check`: the checks before the run and nothing else. Per dataset it names
+    the mode, the older common snapshot when the target no longer has the point, what the rollback
+    destroys on the target, and the datasets under the target that the copy does not have (they are
+    left alone). With `--yes` the same list goes to the run's log; the GUI's "Restore in place"
+    window shows it before "Run" (A-R1b, A-R2b).
+  - A failed `zfs list` on the copy no longer counts as "the copy does not have this dataset". Only
+    ZFS's "dataset does not exist" does; any other failure refuses the rollback of that dataset
+    (A-R1b).
+  - A relationship exported without a template is imported without one; before, the record named
+    `default` (A-T3).
+- **Restore onto a remote machine that no longer has the recovery point** (A-R2, A-B69). The
+  machine is rolled back to the newest older snapshot it shares with the copy (matched by guid) and
+  receives the increment from there, under the `rewind` grant. Before, such a restore asked for
+  `replace`: destroy the dataset and send it whole. A full replace is now used only when there is no
+  common snapshot at or before the recovery point. If the machine cannot be asked, the restore
+  refuses; it does not fall back to a full replace.
+- The edit window's schedule row, with a table change pending, shows the numbers after the change
+  ("[change] no template: 12 h, 7 days ..."). Before, the row showed the numbers from
+  before the change (A-L15).
+
+- **Second live GUI walk on the lab** (A-L8..A-L14, A-B68).
+  - A relationship's prune no longer fails, and no longer raises an alert, when its copy target does not
+    exist yet (a new relationship whose prune minute comes before its first copy). The job writes
+    `SKIPPED: ... does not exist` and ends 0. This applies only to a relationship's own job (`-L`), and
+    only when ZFS says "dataset does not exist"; any other failure is still an error. A target that never
+    appears is still reported by the monitor: waiting, then stale after its thresholds (A-L8).
+  - The wizard plan and summary for "Manual" describe the table (tiers, numbers, method, freezing),
+    not the base template, and no longer paste raw `set-tiers` words into the template line (A-L9,
+    A-L12).
+  - The "use template" plan in the edit window lists the jobs that disappear without a successor
+    (for example a weekly tier the new template does not have); before, it only counted them (A-L10).
+  - The description of a local copy shows the copy time from cron (the source section), not the
+    relation block's default (A-L11).
+  - "Save as template" says what the relationship keeps now (from its config), instead of "no template" (A-L13).
+  - A relationship's description opened before the monitor answered said "no monitor"; it now says
+    "checking" (A-L14).
+- **Live GUI walk on the lab: template and table defects** (A-L1..A-L7, A-B67).
+  - "Manual" in the wizard opened a second time shows the table chosen before, not the
+    template's numbers again (A-L1).
+  - A table change on the target side now gives the source the same numbers; before, the source
+    stayed at the template's numbers. In the wizard that is every changed tier (the source starts
+    from the template, as the target does); in the edit window only tiers where the source kept what
+    the target kept, and tiers added now. The source window's own choice wins. Not for remote
+    snapshots, no-copy relationships or passive copies (A-L2).
+  - `set-tiers` replaces the template fields in the record instead of appending two lines each
+    run (A-L3).
+  - The relationship card says "Template" instead of "Created from"; the table note no longer names a
+    config file when the table comes from a template (A-L4).
+  - The edit plan of a local relationship shows what changes in the crontab; before, it said "no
+    change" while the plan dropped and changed jobs (A-L5).
+  - The edit plan says that after a table change the relationship follows no template, and that
+    `s` saves one from its settings (A-L6).
+  - "Save as template" writes a count (`-D14`) as `keep = 14`; written as `retain` the template
+    read "by age" in F5 (A-L7).
+- **Importing a relationship whose template is not on this host leaves no template behind** (A-B66).
+  `import-relation` built a hidden helper template `import-<NAME>` in a temporary directory, kept that
+  directory, and wrote the absent template's name into the record. The record now names no template
+  (the relationship follows none here, as after `set-tiers`), and the helper's directory is removed once
+  the import completes.
+- **Source retention in the wizard leaves no source template** (A-B65). A changed source
+  retention saved a template `<template>-src-<tiers>` (hidden from the lists by its name; for an own
+  relationship `relacja-<NAME>-src`, hidden by the flag) and passed it as `--source-profile=`. The
+  window now gives `set-tiers` words (`--src-tier ... --keep=`/`--retain=`, `--drop-src-tier`), put
+  onto the relationship's config right after the create -- the edit window's own path. No GUI window
+  saves a hidden template any more.
+- **Short source retention in the wizard leaves no hidden template** (A-B64). "Remote snapshots"
+  with short retention (Advanced) saved a hidden copy of the chosen template,
+  `relacja-<NAME>-fastprune`, and created the relationship from it. The relationship is now created
+  from the chosen template, and right after the create the retention goes onto its config the way the
+  edit window does it: `show-tiers` -> every tier `retain=-h<N>`, pruned hourly -> one `set-tiers`.
+- **"Manual" in the new-relation wizard leaves no hidden template** (A-B63). Step 6 "Manual"
+  saved the edited tier table as a hidden template `relacja-<NAME>` and created the relationship
+  from it. The relationship is now created from the visible template the table started from, and
+  the table goes onto its config with one `set-tiers` right after (shown in the plan), the same as
+  "Manual" when editing a relationship. With no change in the table it is just that template.
+- **A changed tier table means the relationship follows no template** (A-B62; replaces #94,
+  which was not released). After Edit -> Schedule -> Set manually the relationship kept naming the
+  template it no longer followed. `set-tiers` now clears the template names in the record; F3 and
+  the relationship windows say "no template", and the edit menu shows what the config keeps.
+  Applying a template again ("Use template", `edit-relation --profile=`) names it again. Without a
+  template, `edit-relation` is refused until one is named (it rebuilds from it), and a new dataset with no dataset
+  in the relationship to copy from is refused instead of taking the `default` template.
+- **"Save as template" saves what the relationship does now** (A-B4). In the relationship card
+  it copied the template the relationship was once created from, so after a tier change it saved
+  the old settings, and with no template recorded it refused. `save-profile --from-relation=NAME`
+  builds the template from the relationship's own settings; the card uses it.
+- **Templates: the first copy and the catch-up follow the relationship, not its template** (A-B3,
+  A-B7). They took the snapshot family from the template file named in the relationship record,
+  also after the relationship had been changed (or imported, with no such file on the host). They
+  now read the relationship's own block; the template is read only while the relationship is
+  being created. A snapshot-only relationship with no template recorded is no longer rebuilt from
+  `default` -- the run asks for a template to be chosen.
+- **Restore to a remote target: a child that is not in the copy is left alone** (A-R1). Rolling a
+  remote target back went through every dataset under it, so a child the copy does not have was
+  rolled back too whenever it carried a snapshot of the same name. It is now skipped, as the local
+  rewind already did, and the question before the overwrite names every such dataset ("left alone,
+  not in the copy"). Owner decision 2026-12-04: such datasets are kept, not destroyed.
+- **Generator: config values that reach the cron line are checked** (A-S5, A-S6). `[excluded:]`
+  `keep` accepted `12abc` and `12$(...)` (a glob, not a number) and pasted it into the cron line,
+  where the substitution ran on every run; `ssh_flags` checked only the option words, not their
+  values. Now `keep` is a number or `all`; each `ssh_flags` option takes one value (a port is a
+  number, other values letters, digits and `. _ / @ : = , + -`). A `%` in any generated line is
+  refused: cron would cut the command there.
+- **Resuming an interrupted transfer no longer rolls the target back** (A-S4, A-W2). The resume
+  was received with `zfs recv -F`, past every check the normal path makes first: measured on
+  ZFS 2.2.10, bytes written and a snapshot taken on the target after the interruption were
+  discarded at exit code 0. A resume is now received without `-F`; an untouched target resumes as
+  before, a moved one is refused by ZFS and, after the last attempt, the normal checks decide.
+- **Recursive copies: "already there -- skipping" no longer hides a child that did not land**
+  (A-S2, A-W2). Under `-r` a run whose descendant did not receive failed, but the next run saw
+  the root up to date, skipped with exit code 0 and cleared the alarm. Both engines now prove
+  the whole tree before skipping; a missing descendant keeps the run FAILED and names it.
+- **Replica disk in the slot that will not import: an alarm, not "nothing is wrong"** (A-M1).
+  The media gate read every failed `zpool import` as an unplugged disk (exit 1, no alarm). When
+  the scan lists a pool of that name and the import still fails (a damaged pool, a missing
+  vdev, newer ZFS features), the attach now fails (exit 2) and says what ZFS answered.
+- **Retention: a count with a leading zero no longer destroys the whole family** (A-S1).
+  `delsnaps.sh -H08` / `-D09` was read by bash as an octal number; the keep-count came out
+  empty and every matching snapshot was destroyed with exit code 0 (`-H010` kept 8). A config
+  `keep = 08` or `set-tiers --retain=-D08` could reach it. Counts are now decimal (08 = 8), and
+  a keep-count that is not a number refuses the run before anything is deleted.
+- **Restore `--from-copy --overwrite`: the live-dataset guard, every pair, and no file system left
+  unmounted** (A-R6, A-R7, A-R8). The guard that refuses the running system, a busy file system
+  and a running guest's disk was asked only when restoring by relation; `--from-copy --overwrite`
+  now asks it for every destination before the question (a collector copy of a guest disk whose
+  guest lives on another host passes; a guest running here or a pvesr replica target refuses).
+  With several pairs, the first failure no longer ends the run: every pair is tried, reported
+  OK/FAILED, and the keys the run loaded are unloaded. A refused local rollback (and a dry run)
+  mounts again the file systems the run unmounted.
+- **Engines: six smaller audit fixes** (A-M2, A-W1, A-W3, A-W4, A-S1b, A-G1). A pvesr probe that
+  failed (ssh, `zfs list`) no longer reads as "not replicated": no hold is placed and the answer
+  is not cached. A guest whose freeze returned an error is thawed right away. A failed job whose
+  notify script is missing now logs "ALERT NOT SENT" (and to syslog) instead of only its END
+  marker. The target path normalisation (`//pool/x//`) now works (`sed -E`). Monitor thresholds
+  with a leading zero are decimal (`030m` was 24 minutes). `gen-cron.sh -c` with no value refuses
+  instead of looping forever.
+
+### Other
+
+
 ## [1.0.43] — 2026-12-03
 
 - **A source without root SSH from the collector: the GUI and `delete-relation` say so** (lab,

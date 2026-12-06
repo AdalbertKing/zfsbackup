@@ -106,19 +106,29 @@ mogą się rozjeżdżać o strefę czasową między hostami.
 
 ```bash
 zfs-backup.sh restore RELACJA --yes                      # cała relacja, najnowszy punkt
-zfs-backup.sh restore RELACJA:DATASET --yes              # jeden dataset
+zfs-backup.sh restore RELACJA --target DATASET --yes     # jeden dataset
 zfs-backup.sh restore RELACJA --target ds1,ds2 --yes     # wybrane
 zfs-backup.sh restore RELACJA --at="2026-08-10 12:00" --yes
 ```
 
 `--at` to **czas zegarowy**, rozwiązywany per dataset po `creation`.
 
+To samo polecenie z `--check` zamiast `--yes` robi tylko sprawdzenia sprzed biegu i niczego nie
+zmienia. Pokazuje dla każdego datasetu tryb (create / rewind / replace), starszą wspólną migawkę,
+gdy cel nie ma już punktu, co cofnięcie skasuje na celu i datasety pod celem, których kopia nie
+ma (zostają nietknięte). Z `--yes` ta sama lista trafia do dziennika biegu. GUI pokazuje ją
+w oknie przed „Uruchom”.
+
 ### Odtworzenie na **inną** maszynę
 
 ```bash
 zfs-backup.sh restore SKAD DOKAD --yes                   # te same ścieżki
-zfs-backup.sh restore SKAD:ds DOKAD:ds2 --yes            # inna ścieżka
+zfs-backup.sh restore SKAD DOKAD --target ds --onto ds2 --yes   # inna ścieżka
 ```
+
+Zapis z dwukropkiem (`RELACJA:DATASET`, `SKAD:ds DOKAD:ds2`) nie jest już czytany: nazwa datasetu
+ZFS może zawierać `:`, więc został wycofany (2026-08-30) i teraz kończy się odmową z formą flag
+jak wyżej.
 
 `DOKAD` to **etykieta parowania** (nazwa, pod którą kolektor zna sparowaną maszynę), nigdy dowolny host — czyli maszyna, z którą
 kolektor jest już sparowany, ma przypięty klucz i może poprosić o zgodę. Nie da
@@ -164,6 +174,12 @@ deploy.sh --show-restore=ETYKIETA
 `--replace` jest osobne i nigdy nie wynika ze zwykłej zgody: pozwala
 **zniszczyć** to, co maszyna ma teraz, i położyć starszą kopię. Bez niego
 kolektor może pisać tam, gdzie jest wolne miejsce.
+
+Odzysk potrzebuje `--replace` tylko wtedy, gdy maszyna nie ma z kopią żadnej wspólnej migawki
+z chwili punktu odzysku lub wcześniejszej.
+Jeśli nie ma już punktu odzysku, ale ma starszą wspólną migawkę (po GUID), odzysk cofa ją do tej
+migawki i dosyła resztę z kopii. Wystarcza do tego zwykła zgoda; cofnięcie niszczy to, co maszyna
+ma po tej migawce.
 
 Zgoda **nie wygasa**. Nadaje dokładnie `receive,rollback,create,canmount,mountpoint`
 i przy cofnięciu zabiera **dokładnie je** — uprawnienia backupu zostają.
@@ -297,7 +313,7 @@ Pełne flagi: `zfs-backup.sh --help`. Czasowniki bez `--yes` tylko planują.
 
 | czasownik | po co | przykład |
 |---|---|---|
-| `edit-relation` | zmień zainstalowaną relację na miejscu (sekcje generowane od nowa z profilu); bez parowania i bez ruchu danych | `zfs-backup.sh edit-relation NAZWA --profile=P --plan` |
+| `edit-relation` | zmień zainstalowaną relację na miejscu (sekcje generowane od nowa z szablonu podanego w `--profile=`, zawsze wymagany); bez parowania i bez ruchu danych | `zfs-backup.sh edit-relation NAZWA --profile=P --plan` |
 | `delete-relation` | usuń relację w całości: zadania tutaj, konto na źródle (`deploy.sh --leave`, pomijane, gdy z tego hosta korzysta inna relacja) i rekord, co zwalnia nazwę; kopie na dysku zostają, chyba że `--destroy-copies`; bez `--yes` tylko plan. Plan wymienia migawki, które zostają i których po zmianie nie czyści żadna linia konfiguracji (źródło na innym hoście jest liczone z `--check-source`). Gdy połowa źródła się nie uda (źródło nie odpowiada albo jego `--leave` zawodzi), rekord zostaje do ponowienia, a `deploy.sh --uninstall` odmawia, dopóki to polecenie nie przejdzie (`--keep-source`, gdy źródła już nie ma). Tak samo blokuje usunięty rekord bez tej informacji (starsze wydanie, samo `remove-client`) | `zfs-backup.sh delete-relation NAZWA --yes` |
 | `add-source` | dołóż jeden dataset do zainstalowanej relacji, po obu stronach | `zfs-backup.sh add-source NAZWA hdd/db --yes` |
 | `remove-source` | wyjmij jeden dataset z relacji, po obu stronach; odebrane kopie zostają | `zfs-backup.sh remove-source NAZWA hdd/db --yes` |
@@ -339,7 +355,8 @@ załaduj klucz. Kreator GUI dodaje `--raw` sam.
 | czasownik | po co | przykład |
 |---|---|---|
 | `show-tiers` | szczeble retencji jednej relacji, z jej bloku w configu | `zfs-backup.sh show-tiers NAZWA` |
-| `set-tiers` | zmień szczeble w configu jedną atomową podmianą | `zfs-backup.sh set-tiers NAZWA --tier=SZCZEBEL --keep=N --plan` |
+| `set-tiers` | zmień szczeble w configu jedną atomową podmianą; relacja jest potem bez szablonu | `zfs-backup.sh set-tiers NAZWA --tier=SZCZEBEL --keep=N --plan` |
+| `save-profile --from-relation` | zapisz jako nowy szablon to, co relacja trzyma teraz (jej config) | `zfs-backup.sh save-profile --from-relation=NAZWA --as=NOWY` |
 | `audit-source-retention` | audyt: które źródła pull nie mają ograniczonej retencji; `--apply` dopisuje brakujące | `zfs-backup.sh audit-source-retention` |
 
 ### Odzysk

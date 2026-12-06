@@ -105,19 +105,28 @@ can differ by a time zone between hosts.
 
 ```bash
 zfs-backup.sh restore RELATION --yes                      # the whole relation, the latest point
-zfs-backup.sh restore RELATION:DATASET --yes              # one dataset
+zfs-backup.sh restore RELATION --target DATASET --yes     # one dataset
 zfs-backup.sh restore RELATION --target ds1,ds2 --yes     # selected ones
 zfs-backup.sh restore RELATION --at="2026-08-10 12:00" --yes
 ```
 
 `--at` is **wall-clock time**, resolved per dataset by `creation`.
 
+The same command with `--check` instead of `--yes` runs only the checks before the run and
+changes nothing. It shows, per dataset, the mode (create / rewind / replace), the older common
+snapshot when the target no longer has the point, what the rollback destroys on the target, and
+the datasets under the target that the copy does not have (they are left alone). With `--yes`
+the same list goes to the run's log. The GUI shows it in the window before "Run".
+
 ### Restore onto a **different** machine
 
 ```bash
 zfs-backup.sh restore FROM TO --yes                   # the same paths
-zfs-backup.sh restore FROM:ds TO:ds2 --yes            # a different path
+zfs-backup.sh restore FROM TO --target ds --onto ds2 --yes   # a different path
 ```
+
+The colon spelling (`RELATION:DATASET`, `FROM:ds TO:ds2`) is no longer read: a ZFS dataset name
+may contain `:`, so it was retired (2026-08-30) and is now refused with the flag form above.
 
 `TO` is a **pairing label** (the name under which the collector knows a paired machine), never an arbitrary host. That is, a machine the
 collector is already paired with, has a pinned key for, and can ask for consent. You
@@ -163,6 +172,12 @@ deploy.sh --show-restore=LABEL
 `--replace` is separate and never follows from an ordinary consent: it allows
 **destroying** what the machine has now and putting an older copy in its place. Without it
 the collector can write where there is free space.
+
+A restore needs `--replace` only when the machine shares no snapshot with the copy at or before
+the recovery point. If it
+no longer has the recovery point but still shares an older snapshot (matched by GUID), the
+restore rolls it back to that snapshot and sends the rest from the copy. The ordinary consent
+covers that; the rollback destroys whatever the machine has after that snapshot.
 
 The consent **does not expire**. It grants exactly `receive,rollback,create,canmount,mountpoint`
 and on withdrawal takes away **exactly those**; the backup permissions stay.
@@ -296,7 +311,7 @@ Full flags: `zfs-backup.sh --help`. Verbs without `--yes` only plan.
 
 | verb | what for | example |
 |---|---|---|
-| `edit-relation` | change an installed relation in place (sections regenerated from the profile); no pairing and no data movement | `zfs-backup.sh edit-relation NAME --profile=P --plan` |
+| `edit-relation` | change an installed relation in place (sections regenerated from the template named with `--profile=`, always required); no pairing and no data movement | `zfs-backup.sh edit-relation NAME --profile=P --plan` |
 | `delete-relation` | remove a relation entirely: the jobs here, the account on the source (`deploy.sh --leave`, skipped when another relation uses this host) and the record, which frees the name; copies on disk stay unless `--destroy-copies`; without `--yes` only a plan. The plan names the snapshots that stay and that no line of the config prunes after it (a source on another host is counted with `--check-source`). When the source half does not complete (the source does not answer, or its `--leave` fails), the record stays for a retry, and `deploy.sh --uninstall` refuses until this command completes (`--keep-source` when the source is gone). A removed record without that information (an older release, a bare `remove-client`) blocks the same way | `zfs-backup.sh delete-relation NAME --yes` |
 | `add-source` | add one dataset to an installed relation, on both sides | `zfs-backup.sh add-source NAME hdd/db --yes` |
 | `remove-source` | take one dataset out of a relation, on both sides; copies already taken stay | `zfs-backup.sh remove-source NAME hdd/db --yes` |
@@ -338,7 +353,8 @@ the first run -- add `--raw`, leave it out with `--exclude-child`, or load the k
 | verb | what for | example |
 |---|---|---|
 | `show-tiers` | the retention tiers of one relation, from its block in the config | `zfs-backup.sh show-tiers NAME` |
-| `set-tiers` | change the tiers in the config in one atomic swap | `zfs-backup.sh set-tiers NAME --tier=TIER --keep=N --plan` |
+| `set-tiers` | change the tiers in the config in one atomic swap; the relation then follows no template | `zfs-backup.sh set-tiers NAME --tier=TIER --keep=N --plan` |
+| `save-profile --from-relation` | save what a relation keeps now (its config) as a new template | `zfs-backup.sh save-profile --from-relation=NAME --as=NEW` |
 | `audit-source-retention` | audit: which pull sources have no bounded retention; `--apply` adds the missing ones | `zfs-backup.sh audit-source-retention` |
 
 ### Restore

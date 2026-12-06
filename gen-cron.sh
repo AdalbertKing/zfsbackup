@@ -456,6 +456,12 @@ DIGEST_SCRIPT="${DIGEST_SCRIPT:-/root/scripts/alert-digest.sh}"
 # [alerts] digest_time in the host settings file (F10 in the GUI) -- the env still wins.
 _st_dig="$(settings_time_to_cron "$(settings_get alerts.digest_time 07:00)" 2>/dev/null)" || _st_dig=""
 DIGEST_SCHEDULE="${DIGEST_SCHEDULE:-${_st_dig:-0 7 * * *}}"
+# D6 (audit 2026-12-04): root's log is the default only for root. Run as another account
+# (the delegated one, with no CRON_LOG= and no [defaults] cron_log), the jobs log to that
+# account's home -- /root/scripts is not writable there, and every job line would name it.
+if [ -z "${CRON_LOG:-}" ] && [ "$(id -u)" -ne 0 ] && [ -n "${HOME:-}" ]; then
+    CRON_LOG="$HOME/cron.log"
+fi
 CRON_LOG="${CRON_LOG:-/root/scripts/cron.log}"
 # The install lock lives in the project's SHARED lock directory, not /var/run.
 #
@@ -1180,6 +1186,110 @@ split_recursion_flags() {   # <flags>  -> 0 ok / 1 refused (SR_ERR set)
 # something untrue about the job. Deliberately NOT fatal: it is harmless at
 # runtime, and a regeneration that suddenly refuses to produce a crontab is worse
 # than one that produces a correct crontab and tells you to tidy the config.
+# REV-20261204-B56: a config may pass ssh options with -O (in 'flags' and in 'ssh_flags'),
+# and the engines put them FIRST on the ssh line -- OpenSSH keeps the first value of a key.
+# So -O StrictHostKeyChecking=no in a config switched off the pinned host-key check (S1),
+# and ProxyCommand/LocalCommand ran a command. The character check (A-S5) does not see
+# that. A config may set only these keys (any letter case, as ssh reads them): the ones
+# the package writes itself (HostKeyAlias, GlobalKnownHostsFile=/dev/null, CheckHostIP)
+# and connection tuning that cannot touch host keys or run anything. The engines' own -O
+# on the command line is unchanged (an admin tool, documented there).
+ssh_cfg_opt_ok() {   # <NAME=VALUE> -> 0, or the reason on stdout and rc 1
+    local o="$1" k v
+    case "$o" in '"'*'"') o="${o#'"'}"; o="${o%'"'}" ;; "'"*"'") o="${o#"'"}"; o="${o%"'"}" ;; esac
+    case "$o" in ?*=*) ;; *) echo "'$o' -- write NAME=VALUE"; return 1 ;; esac
+    k="${o%%=*}"; v="${o#*=}"
+    case "${k,,}" in
+        hostkeyalias|checkhostip|connecttimeout|connectionattempts|serveraliveinterval|serveralivecountmax|controlmaster|controlpersist|ipqos|addressfamily|port|compression)
+            return 0 ;;
+        globalknownhostsfile)
+            [ "$v" = /dev/null ] && return 0
+            echo "'$o' -- GlobalKnownHostsFile may only be /dev/null here (the package pins host keys with -k)"; return 1 ;;
+    esac
+    echo "'$k' is not an ssh option a config may set -- allowed: HostKeyAlias, GlobalKnownHostsFile=/dev/null, CheckHostIP, ConnectTimeout, ConnectionAttempts, ServerAliveInterval, ServerAliveCountMax, ControlMaster, ControlPersist, IPQoS, AddressFamily, Port, Compression. Others could switch off the host-key check or run a command."
+    return 1
+}
+
+# THE CHECKED WORDS ARE THE EXECUTED WORDS (REV-20261204-B56, design 64ffdbc3 accepted
+# with change). A flags string is kept as the engine's argv, one word per blank-separated
+# token: everything in this file -- flags_opt_pairs, the -O allowlist, the -E family
+# check, --reconcile -- reads it with read -a. The cron line is read by /bin/sh, which
+# also removes quotes, expands $ and backslashes, and globs. Round 2's reproducer:
+# flags="'-O' StrictHostKeyChecking=no" -- read -a sees no -O, sh hands the engine one.
+# So, two halves:
+#   flags_words_ok  every word outside an -X pattern uses only letters, digits and
+#                   . _ / @ : = , + - (the ssh_flags set), so sh changes nothing in it
+#                   and splits where read -a splits; anything else is refused by name.
+#                   An -X pattern is a regular expression (`-swap$`, `^rpool/z.*`,
+#                   `x{2,3}`) and keeps its characters, except a single quote (it could
+#                   not be carried inside the replica's sh -c '...') and % (cron turns
+#                   it into a newline).
+#   flags_sh        when the string reaches a cron line, a word outside that set (by now
+#                   only an -X pattern) is double-quoted with \ " $ ` escaped, so sh
+#                   gives the engine exactly that word. It works one level down too,
+#                   inside the single-quoted sh -c of a replica, which has no ' to break.
+# A string made only of plain words is pasted unchanged: no line on the estate moves.
+flags_plain_word() {   # <word> <ctx> -> die unless sh leaves the word as it is
+    case "$1" in
+        *[!A-Za-z0-9._/@:=,+-]*)
+            die "$2: flags word '$1' -- outside an -X pattern a word may use letters, digits and . _ / @ : = , + - only. A quote, backslash, \$, \`, * ? [, ~, #, % or blank there is read by the shell that runs the cron line, so the engine would get other words than the ones checked here." ;;
+    esac
+}
+flags_xpat_ok() {   # <pattern> <ctx>
+    case "$1" in
+        *"'"*) die "$2: -X pattern '$1' has a single quote -- it cannot be carried into the cron line (a replica runs inside sh -c '...'). Write the pattern without it." ;;
+        *%*)   die "$2: -X pattern '$1' has a % -- cron turns % into a newline. Write the pattern without it." ;;
+    esac
+}
+flags_words_ok() {   # <flags> <ctx> -> die on a word the cron line's shell would change
+    local t rest c pre i=0 n want="" opts=1
+    local -a toks=()
+    read -r -d '' -a toks <<< "$1" || true
+    n=${#toks[@]}
+    while [ "$i" -lt "$n" ]; do
+        t="${toks[$i]}"; i=$((i + 1))
+        if [ -n "$want" ]; then
+            if [ "$want" = X ]; then flags_xpat_ok "$t" "$2"; else flags_plain_word "$t" "$2"; fi
+            want=""; continue
+        fi
+        if [ "$opts" -eq 0 ]; then flags_plain_word "$t" "$2"; continue; fi
+        case "$t" in
+            --) opts=0; continue ;;
+            -?*) ;;
+            *) flags_plain_word "$t" "$2"; continue ;;
+        esac
+        # An option cluster, walked as flags_opt_pairs walks it: the word up to an
+        # argument letter is plain; an argument attached to X is a pattern.
+        rest="${t#-}"; pre="-"
+        while [ -n "$rest" ]; do
+            c="${rest%"${rest#?}"}"; rest="${rest#?}"; pre="$pre$c"
+            case "$FLAGS_ARG_LETTERS" in
+                *"$c"*)
+                    if [ -z "$rest" ]; then want="$c"
+                    elif [ "$c" = X ]; then flags_plain_word "$pre" "$2"; flags_xpat_ok "$rest" "$2"; pre=""
+                    fi
+                    break ;;
+            esac
+        done
+        [ -z "$pre" ] || flags_plain_word "$t" "$2"
+    done
+}
+flags_sh() {   # <flags, argv words> -> the same words as /bin/sh text
+    case "$1" in *[!A-Za-z0-9._/@:=,+\ -]*) ;; *) printf '%s' "$1"; return 0 ;; esac
+    local t q out=""
+    local -a toks=()
+    read -r -d '' -a toks <<< "$1" || true
+    for t in "${toks[@]}"; do
+        case "$t" in
+            *[!A-Za-z0-9._/@:=,+-]*)
+                q="${t//\\/\\\\}"; q="${q//\"/\\\"}"; q="${q//\$/\\\$}"; q="${q//\`/\\\`}"
+                t="\"$q\"" ;;
+        esac
+        out="${out:+$out }$t"
+    done
+    printf '%s' "$out"
+}
+
 lint_flags() {
     local flags="$1" ctx="$2" dst="${3:-}" tok letters _l _a
     # REV-20261106-190: 'flags' is pasted into a root crontab line as it stands.
@@ -1195,6 +1305,13 @@ lint_flags() {
         [ "$_l" = E ] || continue
         family_name_ok "$_a" || die "$ctx: flags carries -E '$_a' -- not a snapshot family name (letters, digits, _ . : -, not starting with -)"
     done < <(flags_opt_pairs "$flags")
+    while IFS=$'\t' read -r _l _a; do
+        [ "$_l" = O ] || continue
+        _a=$(ssh_cfg_opt_ok "$_a") || die "$ctx: flags -O $_a"
+    done < <(flags_opt_pairs "$flags")
+    # After the -E and -O checks, so their own messages stay what they were; a word the
+    # cron line's shell would change is refused here whatever those walks saw in it.
+    flags_words_ok "$flags" "$ctx"
     letters="$(flags_opt_letters "$flags")"
     for tok in $letters; do
         case "$tok" in
@@ -1253,16 +1370,43 @@ lint_ssh_flags() {
         *:*) ;;
         *) warn "$ctx: ssh_flags is set but scope '$scope' has no ':' -- delsnaps.sh only opens ssh for entries that look remote, so this has no effect unless the scope itself is missing a host prefix" ;;
     esac
-    for tok in $flags; do
+    # A-S5 (audit 2026-12-04): only words starting with '-' used to be checked,
+    # so any VALUE passed -- and the whole string is pasted into the cron line,
+    # where a shell runs it on every run (`$(...)`, `;`, quotes; `%` cuts a cron
+    # line). Now each option takes exactly one value; a port is a number, any
+    # other value uses a plain set of characters (paths, host aliases,
+    # cipher names, Key=Value). read -a, not `for in $flags`: no globbing.
+    local -a _toks; local _want=""
+    read -r -a _toks <<< "$flags"
+    for tok in "${_toks[@]}"; do
+        if [ -n "$_want" ]; then
+            if [ "$_want" = -p ]; then
+                case "$tok" in
+                    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) ;;
+                    *) die "$ctx: ssh_flags -p '$tok' -- a port number" ;;
+                esac
+            else
+                case "$tok" in
+                    -*|*[!A-Za-z0-9._/@:=,+-]*) die "$ctx: ssh_flags $_want '$tok' -- the value may use letters, digits and . _ / @ : = , + - only, and must not start with '-' (it is written into a cron line)" ;;
+                esac
+                if [ "$_want" = -O ]; then
+                    local _why
+                    _why=$(ssh_cfg_opt_ok "$tok") || die "$ctx: ssh_flags -O $_why"
+                fi
+            fi
+            _want=""; continue
+        fi
         case "$tok" in
-            -p|-k|-c|-K|-O) ;;
+            -p|-k|-c|-K|-O) _want="$tok" ;;
             -R) die "$ctx: ssh_flags has -R -- use this section's own 'recursive = yes' instead" ;;
             -F) die "$ctx: ssh_flags has -F -- use this section's own 'clear_cut = yes' instead" ;;
             -B) die "$ctx: ssh_flags has -B -- bookmark mode is [prune-bookmarks:], not a flag to add here" ;;
             -n) die "$ctx: ssh_flags has -n (dry-run) -- never actually prunes anything as a recurring job" ;;
             -*) die "$ctx: ssh_flags has '$tok' -- only -p/-k/-c/-K/-O are accepted here (SSH connection options); retention and recursion have their own fields" ;;
+            *) die "$ctx: ssh_flags has '$tok' where an option was expected -- -p/-k/-c/-K/-O, each followed by one value" ;;
         esac
     done
+    [ -z "$_want" ] || die "$ctx: ssh_flags ends with $_want and no value"
 }
 
 # cron2conf.sh carries a byte-identical copy of this, deliberately -- it is
@@ -2343,10 +2487,12 @@ build_excluded_section() {
     local sec="$1" prefix="$2" keep
     ini_has "$sec" keep || die "[excluded:$prefix] has no 'keep' (how many NEWEST to protect: a number, or 'all')"
     keep="$(trim "$(ini_get "$sec" keep)")"
+    # A-S5 (audit 2026-12-04): `[1-9][0-9]*` is a glob, not a number -- it let
+    # `12abc` and `12$(...)` through into `-P "prefix:keep"` in the cron line.
     case "$keep" in
-        all|0|[1-9]|[1-9][0-9]*) ;;
         "") die "[excluded:$prefix]: 'keep' is set but blank -- use a number, or 'all'" ;;
-        *) die "[excluded:$prefix]: keep='$keep' -- expected a non-negative integer or 'all'" ;;
+        all|0) ;;
+        0*|*[!0-9]*) die "[excluded:$prefix]: keep='$keep' -- expected a non-negative integer or 'all'" ;;
     esac
     PROTECT_FLAGS="$PROTECT_FLAGS-P \"$prefix:$keep\" "
 }
@@ -2886,6 +3032,7 @@ build_snaponly_section() {
             flags="$(maybe_add_quiesce "$flags" "$quiesce")"
             [ -n "$ssh_flags" ] && flags="${flags:+$flags }$ssh_flags"
             flags="${flags:+$flags }-L $pair_label"
+            flags_words_ok "$flags" "$tctx"
             local label raw_notify word notify
             label="$(notify_label "$sec")" || label=""
             raw_notify="$(resolve_field notify_raw "$sec" "$tmpl" "")" || raw_notify=""
@@ -3931,7 +4078,7 @@ emit_send() {
             local_base="$PULL_LOCAL_BASE"
             local cmd
             cmd="$REPO_DIR/snapget.sh -m \"$prefix\""
-            [ -n "$flags" ] && cmd="$cmd $flags"
+            [ -n "$flags" ] && cmd="$cmd $(flags_sh "$flags")"
             cmd="$cmd \"$dst\""
             [ -n "$local_base" ] && cmd="$cmd \"$local_base\""
             cmd="$(media_bracket "$media" "$local_base" "${plabel:-$label}" "$cmd")"
@@ -3999,7 +4146,7 @@ emit_send() {
         local cmd engine=snapsend.sh
         [ -n "$dst" ] && [[ "$dst" != *:* ]] && [[ "$dst" != *@* ]] && engine=snapget.sh
         cmd="$REPO_DIR/$engine -m \"$prefix\""
-        [ -n "$flags" ] && cmd="$cmd $flags"
+        [ -n "$flags" ] && cmd="$cmd $(flags_sh "$flags")"
         cmd="$cmd \"$src\""
         [ -n "$dst" ] && cmd="$cmd \"$dst\""
         # The LANDING dataset, not just the pool: snapsend composes dst/src, and
@@ -4211,7 +4358,7 @@ emit_snaponly() {
     for e in "${SNAPONLY_ENTITIES[@]+"${SNAPONLY_ENTITIES[@]}"}"; do
         IFS="$SEP" read -r scope tier schedule prefix flags notify <<< "$e"
         cmd="$REPO_DIR/snapget.sh -s -m \"$prefix\""
-        [ -n "$flags" ] && cmd="$cmd $flags"
+        [ -n "$flags" ] && cmd="$cmd $(flags_sh "$flags")"
         cmd="$cmd \"$scope\""
         JOB_LINES+=("$(job_cron_line "$schedule" "$cmd" "$notify" "$(pve_guard_spec "${scope%%:*}" "${scope#*:}")")")
     done
@@ -4655,7 +4802,9 @@ emit_replicas() {
         # the rest of this run's pruning (pruning less is the safe side) and its rc folds
         # into the copy's; the next run prunes again.
         local _keepcmd="" _vt _vd
-        _vd="$REPO_DIR/delsnaps.sh$([ "$recursive" = 1 ] && printf ' -R')"
+        # -A (#99): before the first copy of a source that has no snapshot yet, <dst>/<source>
+        # does not exist -- nothing to prune, not a failed run.
+        _vd="$REPO_DIR/delsnaps.sh -A$([ "$recursive" = 1 ] && printf ' -R')"
         if [ -n "$keep" ]; then
             _keepcmd="$_vd \"$dst/%s\" \"$prefix\" -M$keep"
         elif [ -n "$vacuum" ]; then
@@ -4789,7 +4938,7 @@ replica_engine_cmd() {   # <prefix> <recursive> <hist> <flags> <source> <dst> [p
     else c="$REPO_DIR/snapget.sh -m \"$prefix\" -M"; fi
     [ "$recursive" = "1" ] && c="$c -R"
     [ -n "$hist" ] && c="$c $hist"
-    [ -n "$flags" ] && c="$c $flags"
+    [ -n "$flags" ] && c="$c $(flags_sh "$flags")"
     printf '%s "%s" "%s"' "$c" "$src" "$dst"
 }
 
@@ -4939,11 +5088,11 @@ install_crontab() {
         local conflicts
         # Only lines that RUN: a commented-out line schedules nothing (A6, field
         # 2026-11-05: 25 '#...snapsend' lines of a retired schedule refused the install).
-        conflicts="$(grep -vE '^[[:space:]]*#' "$current" | grep -E 'snapsend\.sh|delsnaps\.sh|check-snap-age\.sh' || true)"
+        conflicts="$(grep -vE '^[[:space:]]*#' "$current" | grep -E 'snapsend\.sh|snapget\.sh|delsnaps\.sh|check-snap-age\.sh' || true)"
         if [ -n "$conflicts" ]; then
             {
                 echo "gen-cron.sh: error: crontab has no managed block yet, but already contains"
-                echo "lines calling snapsend.sh/delsnaps.sh/check-snap-age.sh (listed below)."
+                echo "lines calling snapsend.sh/snapget.sh/delsnaps.sh/check-snap-age.sh (listed below)."
                 echo "Appending blindly would run these jobs twice on overlapping schedules --"
                 echo "this is exactly what happened on pve1.11 (198.51.100.11) previously."
                 echo "Remove or migrate the old lines manually first, then re-run --install."
@@ -5288,7 +5437,10 @@ REPLICA_FULL=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -c) CONFIG="$2"; shift 2 ;;
+        # A-G1 (audit 2026-12-04): `-c` with no value: `shift 2` fails with one argument left and
+        # the loop spun forever on the same "-c".
+        -c) [ $# -ge 2 ] || { echo "Error: -c needs a config file" >&2; exit 1; }
+            CONFIG="$2"; shift 2 ;;
         --install) INSTALL=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --migrate-recursion) MIGRATE=1; shift ;;
@@ -5758,6 +5910,16 @@ emit_monitor
 # whose whole point was a monitor-only config.
 [ "${#JOB_LINES[@]}" -gt 0 ] || [ "${#RETAIN_LINES[@]}" -gt 0 ] || [ "${#MONITOR_LINES[@]}" -gt 0 ] \
     || die "no send/prune/monitor rules resolved from $CONFIG"
+
+# A-S6 (audit 2026-12-04): in a crontab an unescaped `%` ends the command and
+# feeds the rest to its stdin -- a value carrying one would silently cut a job
+# line. Nothing this generator writes uses `%` itself, so any `%` came from the
+# config: refuse it here, whatever field it rode in on.
+for _pl in "${JOB_LINES[@]}" "${RETAIN_LINES[@]}" "${MONITOR_LINES[@]}"; do
+    case "$_pl" in
+        *%*) die "a value from $CONFIG puts '%' into a cron line (cron cuts the command there): $_pl" ;;
+    esac
+done
 
 if [ "$INSTALL" -eq 1 ]; then
     install_crontab

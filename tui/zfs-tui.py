@@ -1520,14 +1520,14 @@ def pl_relacje(n):
 
 
 def profile_word(name, rel_name=None):
-    """Szablon relacji słowami: ukryty szablon relacji (relacja-<NAZWA>, P4) to
-    'własne ustawienia (tabela)', nie nazwa pliku."""
+    """Szablon relacji słowami. A-B62 (audyt 2026-12-04, właściciel: zmieniona tabela =
+    relacja bez szablonu): set-tiers zeruje nazwę w rekordzie, więc pusta nazwa to
+    'bez szablonu'; tak samo stary ukryty szablon relacji (relacja-<NAZWA>, P4) -- to nie
+    szablon, który ktoś wybrał. Zastępuje dopisek #94 (TIERS_EDITED)."""
     if not name:
-        return "?"
-    # X19 (wlasciciel 2026-10-14): szczeble zyja w CONFIGU relacji; nazwa szablonu mowi
-    # tylko, z czego relacja POWSTALA -- ukryty szablon relacji to "wlasne ustawienia".
+        return _(u"bez szablonu")
     if rel_name and name.startswith("relacja-%s" % rel_name):
-        return _(u"własne ustawienia relacji")
+        return _(u"bez szablonu")
     return name
 
 
@@ -3914,7 +3914,7 @@ def rel_detail_pairs(row, data, now, ch):
     tgt = rel.get("client_target", "?")
     md = rel.get("managed_datasets", [])
     pairs.append((_("Cel"), tgt + ("   -> %s" % ", ".join(md) if md else "")))
-    prof = rel.get("profile") or "?"
+    prof = profile_word(rel.get("profile"), rel.get("name"))
     if rel.get("source_profile"):
         prof += _(u"   źródło: %s") % rel["source_profile"]
     rec = rel.get("recursion") or ""
@@ -4194,9 +4194,9 @@ def _relation_opis_lines(row, data, now, ch, w, repo=None, files=None):
     out.extend(detail_kv(ch, pairs, w))
     out.append("")
     out.append(_(u"jak długo trzyma"))
-    # X19: liczby i godziny są niżej (wiersze kopii i sprzątania, z configu); szablon to
-    # tylko informacja, z czego relacja powstała.
-    pairs = [(_(u"Powstała z"), profile_word(rel.get("profile"), rel.get("name")))]
+    # X19: liczby i godziny są niżej (wiersze kopii i sprzątania, z configu); tu tylko nazwa
+    # szablonu, za którym relacja idzie ("bez szablonu" po zmianie tabeli, A-B62; A-L4: było "Powstała z").
+    pairs = [(_(u"Szablon"), profile_word(rel.get("profile"), rel.get("name")))]
     if not rel.get("source_profile") and (rel.get("passive") == "1" or rel.get("mode") == "sync"):
         pairs.append((_(u"Źródło"), _(u"bez czyszczenia (źródło nie czyści)")))
     if any(job_is_mirror(j) for j in row.get("jobs") or []):
@@ -4233,10 +4233,15 @@ def _relation_opis_lines(row, data, now, ch, w, repo=None, files=None):
             # prune_schedule_src_hourly), a show-config podaje szablon pelna nazwa
             # (profile__relacja-pve9__hourly). Okno bralo wtedy rytm bloku: pve9 na pve10
             # "co godzinę (:01)", cron pobieral o :13 (przejscie na zywo 2026-10-23).
+            # A-L11 (lab pve10, 2026-12-04): kopia LOKALNA -- szablon zrodla to ...__lsrc_hourly,
+            # a sekcja zrodla nosi send_schedule_hourly; okno mowilo "co godzine (:01)" z bloku
+            # relacji, cron kopiowal o :38.
             def _tf(field, u):
                 if not u:
                     return None
-                return f.get(field + "_" + u) or f.get(field + "_" + u.rsplit("__", 1)[-1])
+                s = u.rsplit("__", 1)[-1]
+                return (f.get(field + "_" + u) or f.get(field + "_" + s)
+                        or (f.get(field + "_" + s[len("lsrc_"):]) if s.startswith("lsrc_") else None))
             if sec.get("kind") in ("dataset", "snaponly"):
                 _src, _dst = f.get("src") or "", sec.get("name") or ""
                 _w = u"pobranie" if "@" in _src else (u"wysyłka" if "@" in _dst else u"kopia")
@@ -4322,6 +4327,10 @@ def _relation_opis_lines(row, data, now, ch, w, repo=None, files=None):
                     out.append(_(u"    (i %d podobnych dla pozostałych datasetów)") % (len(rl) - 1))
             if m.get("paused_local"):
                 out.append(_(u"    linia wstrzymana (pauza)"))
+    elif row.get("verdict") == "SPRAWDZAM":
+        # A-L14 (lab pve10, 2026-12-04): okno otwarte, zanim monitor odpowiedział (mark_pending),
+        # mówiło "bez monitora", choć cron ma monitory -- po ponownym otwarciu były.
+        out.append(_(u"  monitor: sprawdzam… (otwórz okno ponownie za chwilę)"))
     else:
         out.append(_(u"  bez monitora -- nikt nie sprawdza, czy kopia dalej się robi"))
     last = row["last"]
@@ -5084,7 +5093,7 @@ TEMPLATE_KIND = {"package": u"wbudowany", "user": u"własny", "shadow": u"POMIJA
 
 
 def template_detail_pairs(p):
-    """Panel szablonu (F5), U21: Rodzaj, Sposob, Trzyma i Uzyty sa w liscie,
+    """Panel szablonu (F5), U21: Rodzaj, Sposob, Trzyma i Utworzone z sa w liscie,
     szczeble i relacje -- w zakladkach."""
     w = profile_words(p)
     pairs = []
@@ -5124,7 +5133,7 @@ def render_szablony(data, cursor, width, height, now, ch, message="", rows=None,
         child = tpl_children(tabs[ti][0], p, rows, now, ch)
         child.update({"name": p.get("name"), "tabs": tabs, "ti": ti})
     return render_tabbed(data, width, height, now, ch, "szablony", _(u"Szablony retencji (%d)") % len(profs),
-                         [_(u"Nazwa"), _(u"Rodzaj"), _(u"Sposób"), _(u"Trzyma"), _(u"Użyty")], cells, cursor,
+                         [_(u"Nazwa"), _(u"Rodzaj"), _(u"Sposób"), _(u"Trzyma"), _(u"Utworzone z")], cells, cursor,
                          _(u"Enter szczegóły   Ins nowy z zaznaczonego   Del usuń własny   Tab niżej"),
                          det_title, det, child, focus, pair_cursor, screen_actions("szablony"),
                          [_(u"Brak szablonów.")], prio=[0, 3, 2, 4, 1], flex=3)

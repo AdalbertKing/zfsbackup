@@ -544,14 +544,25 @@ HOLD_TAG="zfssnapall_inflight"
 declare -A PVESR_MANAGED_CACHE=()
 is_pvesr_managed() {
     local ds="$1" remote_user="${2:-}" remote_host="${3:-}"
-    local key="${remote_host}:${ds}" found
+    local key="${remote_host}:${ds}" found out prc=0
     if [ -z "${PVESR_MANAGED_CACHE[$key]+x}" ]; then
+        # A-M2 (audit 2026-12-04): a probe that FAILED (ssh, zfs list) read as "0 replicate
+        # snapshots" = not pvesr, cached for the run -- and the hold this function exists to
+        # prevent was then placed, wedging pvesr. A failed probe now answers "managed" (skip
+        # the hold: the direction the comment above already chose for doubt) and is NOT
+        # cached, so the next call asks again.
         if [ -n "$remote_host" ]; then
-            found=$(ssh -n "${SSH_OPTS[@]}" "$remote_user@$remote_host" \
-                "zfs list -t snapshot -H -o name -d 1 '$ds' 2>/dev/null | grep -c '@__replicate_'" 2>/dev/null) || found=0
+            out=$(ssh -n "${SSH_OPTS[@]}" "$remote_user@$remote_host" \
+                "zfs list -t snapshot -H -o name -d 1 '$ds' && echo __zsa_probe_ok__" 2>/dev/null) || prc=$?
+            case "$out" in *__zsa_probe_ok__) ;; *) [ "$prc" -ne 0 ] || prc=1 ;; esac
         else
-            found=$(zfs list -t snapshot -H -o name -d 1 "$ds" 2>/dev/null | grep -c '@__replicate_') || found=0
+            out=$(zfs list -t snapshot -H -o name -d 1 "$ds" 2>/dev/null) || prc=$?
         fi
+        if [ "$prc" -ne 0 ]; then
+            log 1 "pvesr probe of ${remote_host:+$remote_host:}$ds failed (rc $prc) -- treated as Proxmox-replicated: no hold this time"
+            return 0
+        fi
+        found=$(printf '%s\n' "$out" | grep -c '@__replicate_') || found=0
         [[ "$found" =~ ^[0-9]+$ ]] || found=0
         if [ "$found" -gt 0 ]; then PVESR_MANAGED_CACHE[$key]=1; else PVESR_MANAGED_CACHE[$key]=0; fi
     fi
@@ -751,13 +762,18 @@ snaps_held_by_tag() {
     else
         refs=$(zfs list -H -o name,userrefs -t snapshot -d 1 "$ds") || return 1
     fi
-    names=$(printf '%s\n' "$refs" | awk -F'\t' '$2 ~ /^[0-9]+$/ && $2 > 0 { print $1 }')
+    # M5 (owner 2026-12-05 "A"): a name with a space is never one of ours (the package holds
+    # only what it made), so it is skipped -- and the remote call below cannot split it.
+    names=$(printf '%s\n' "$refs" | awk -F'\t' '$2 ~ /^[0-9]+$/ && $2 > 0 && $1 !~ /[ \t]/ { print $1 }')
     [ -n "$names" ] || return 0
     if [ -n "$rh" ]; then
         out=$(ssh -n "${SSH_OPTS[@]}" "$ru@$rh" "zfs holds -H $(printf "'%s' " $names)") || return 1
     else
-        # shellcheck disable=SC2086 # snapshot names carry no spaces (zfs naming rules)
-        out=$(zfs holds -H $names) || return 1
+        # M5 (audit): ZFS accepts a space in a dataset or snapshot name (measured, 2.2.10),
+        # so the list goes in as an array, one name per element, never word-split.
+        local -a _hn
+        mapfile -t _hn <<<"$names"
+        out=$(zfs holds -H "${_hn[@]}") || return 1
     fi
     printf '%s\n' "$out" | awk -F'\t' -v t="$HOLD_TAG" '$2 == t { print $1 }'
 }
@@ -1175,11 +1191,12 @@ adopt_legacy_state() {
 # equivalent per-child loop calling process_dataset(), these functions need
 # no changes to cover it -- confirmed by reading syncoid's source, 2026-07-22.
 #
-# NOT yet implemented: pruning of orphaned bookmarks (target retired, or
-# just stale). Each successful transfer replaces the one bookmark it keeps
-# per target, so these don't grow *per run* -- but a target dataset that
-# stops being used entirely leaves its bookmark behind forever. Flagged as a
-# follow-up, not silently forgotten.
+# Orphaned bookmarks (audit M4, 2026-12-05): each successful transfer replaces
+# the one bookmark it keeps per target, so they do not grow per run. A target
+# that stops being used leaves its `#tgt-<tag>` bookmark on the source. Pruning
+# exists -- `delsnaps.sh -B`, emitted for a `[prune-bookmarks:]` section -- but
+# no verb writes such a section by itself, and removing a relation does not
+# touch the source's bookmarks. Automatic removal is the owner's decision.
 
 # Emit the GUID of one dataset@snapshot. Mirrors get_timestamp's remote-vs-
 # local branching but reads the `guid` property instead of `creation`.
@@ -1703,9 +1720,22 @@ validate_remote_host() {
     local_machine_id=$(cat /etc/machine-id 2>/dev/null || echo "UNKNOWN")
 
     # Get remote machine ID through SSH
-    local remote_machine_id
+    local remote_machine_id _vrc=0 _verrf _verr=""
+    _verrf=$(mktemp 2>/dev/null) || _verrf=/dev/null
     remote_machine_id=$(ssh -n "${SSH_OPTS[@]}" "$remote_user@$remote_host" \
-        "cat /etc/machine-id 2>/dev/null || echo 'UNKNOWN'" 2>/dev/null)
+        "cat /etc/machine-id 2>/dev/null || echo 'UNKNOWN'" 2>"$_verrf") || _vrc=$?
+    # M3 (audit 2026-12-04): a failed ssh gave an empty id, which differs from the local
+    # one, so the check "passed" and was cached for the whole run. Unread is not proven:
+    # nothing is cached, and the caller does not transfer this dataset. What ssh said goes
+    # into the message: a peer whose gate refuses (PAIR_DISABLED) must read as that refusal,
+    # not as a bare rc (test/snaponly, "peer gate disabled").
+    if [ "$_vrc" -ne 0 ] || [ -z "$remote_machine_id" ]; then
+        [ "$_verrf" != /dev/null ] && _verr=$(head -c 400 "$_verrf" 2>/dev/null | tr '\n' ' ')
+        [ "$_verrf" != /dev/null ] && rm -f "$_verrf"
+        log 0 "ERROR: could not read the machine-id of $remote_host over ssh (rc=$_vrc)${_verr:+: ${_verr% }} -- the loopback check is not proven, not transferring"
+        return 1
+    fi
+    [ "$_verrf" != /dev/null ] && rm -f "$_verrf"
 
     # Core safety check
     if [[ "$local_machine_id" != "UNKNOWN" && "$local_machine_id" == "$remote_machine_id" ]]; then
@@ -1719,7 +1749,11 @@ validate_remote_host() {
         local local_hostname
         local_hostname=$(hostname -f)
         local remote_hostname
-        remote_hostname=$(ssh -n "${SSH_OPTS[@]}" "$remote_user@$remote_host" "hostname -f")
+        remote_hostname=$(ssh -n "${SSH_OPTS[@]}" "$remote_user@$remote_host" "hostname -f") || remote_hostname=""
+        if [ -z "$remote_hostname" ]; then
+            log 0 "ERROR: could not read the hostname of $remote_host over ssh -- the loopback check is not proven, not transferring"
+            return 1
+        fi
 
         if [[ "$local_hostname" == "$remote_hostname" ]]; then
             log 0 "CRITICAL: Remote hostname matches local ($local_hostname)"
@@ -2884,10 +2918,68 @@ QUIESCE_FREEZE_EPOCH=0
 # Pass 2. Freezes every VM quiesce_prepare deferred. Refusals leave whatever is
 # already frozen to the caller's EXIT trap, which is why the trap is installed
 # before any of this runs.
+# W5 (audit 2026-12-04): THE LOCAL DEADMAN. The EXIT trap thaws on every exit bash
+# itself sees -- not on `kill -9`, not on the OOM killer. The pull path has a detached
+# deadman on the source host (REMOTE QUIESCE below); this is the same idea for a freeze on
+# THIS host. Armed before the first freeze, it watches this run's process and thaws every
+# VM the state file lists when the process is gone, or after QUIESCE_LOCAL_DEADMAN seconds
+# (a run stopped, not killed). The state file is written BEFORE each freeze (a thaw of a
+# guest that is not frozen changes nothing) and rewritten by quiesce_thaw_all; once nothing
+# is left frozen the file is removed and the deadman stopped. setsid when available, so a
+# process-group kill does not take the deadman with the run. QUIESCE_LOCAL_DEADMAN=0 turns
+# it off (test/quiesce does, outside its own W5 case, so a stray deadman cannot thaw
+# through a later case's stub).
+QUIESCE_LOCAL_DEADMAN="${QUIESCE_LOCAL_DEADMAN:-120}"
+QUIESCE_LOCAL_STATE=""
+QUIESCE_LOCAL_DEADMAN_PID=""
+quiesce_local_deadman_arm() {
+    case "$QUIESCE_LOCAL_DEADMAN" in ''|*[!0-9]*|0) return 0 ;; esac
+    [ -n "$QUIESCE_LOCAL_DEADMAN_PID" ] && kill -0 "$QUIESCE_LOCAL_DEADMAN_PID" 2>/dev/null && return 0
+    QUIESCE_LOCAL_STATE=$(mktemp "${TMPDIR:-/tmp}/zfs-quiesce-frozen.XXXXXX" 2>/dev/null) || {
+        QUIESCE_LOCAL_STATE=""
+        log 0 "Quiesce: could not create the deadman's state file -- a run killed with -9 inside the freeze window would leave the guest frozen (the EXIT trap still thaws on every ordinary exit)"
+        return 1
+    }
+    local launch=()
+    command -v setsid >/dev/null 2>&1 && launch=(setsid)
+    "${launch[@]}" bash -c '
+        p=$1 f=$2 max=$3 via=$4 helper=$5 t=0
+        while kill -0 "$p" 2>/dev/null && [ -e "$f" ] && [ "$t" -lt "$max" ]; do sleep 1; t=$((t + 1)); done
+        [ -e "$f" ] || exit 0
+        why="the backup run (pid $p) vanished inside the freeze window"
+        kill -0 "$p" 2>/dev/null && why="the freeze outlived ${max}s"
+        while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            if [ "$via" = helper ]; then sudo -n "$helper" thaw "$id"; else qm guest cmd "$id" fsfreeze-thaw; fi >/dev/null 2>&1 \
+                && logger -t zfs-quiesce "DEADMAN: thawed VM $id -- $why" \
+                || logger -t zfs-quiesce "DEADMAN: thaw of VM $id FAILED -- $why; thaw it by hand: qm guest cmd $id fsfreeze-thaw"
+        done < "$f"
+        rm -f "$f"
+    ' _ "$$" "$QUIESCE_LOCAL_STATE" "$QUIESCE_LOCAL_DEADMAN" "$QUIESCE_VIA" "$QUIESCE_HELPER" >/dev/null 2>&1 </dev/null &
+    QUIESCE_LOCAL_DEADMAN_PID=$!
+    return 0
+}
+# Rewrites the state file to the VMs still frozen; with none left, removes it and stops
+# the deadman. Called by quiesce_thaw_all.
+quiesce_local_deadman_sync() {
+    [ -n "$QUIESCE_LOCAL_STATE" ] || return 0
+    local entry
+    if [ "${#QUIESCE_FROZEN[@]}" -eq 0 ]; then
+        rm -f "$QUIESCE_LOCAL_STATE"
+        [ -n "$QUIESCE_LOCAL_DEADMAN_PID" ] && kill "$QUIESCE_LOCAL_DEADMAN_PID" 2>/dev/null
+        QUIESCE_LOCAL_STATE="" QUIESCE_LOCAL_DEADMAN_PID=""
+        return 0
+    fi
+    for entry in "${QUIESCE_FROZEN[@]}"; do printf '%s\n' "${entry#qemu:}"; done > "$QUIESCE_LOCAL_STATE.new" \
+        && mv -f "$QUIESCE_LOCAL_STATE.new" "$QUIESCE_LOCAL_STATE"
+}
+
 quiesce_freeze_pending() {
     local id
     [ "${#QUIESCE_PENDING_VMS[@]}" -eq 0 ] && return 0
+    quiesce_local_deadman_arm || :
     for id in "${QUIESCE_PENDING_VMS[@]}"; do
+        [ -n "$QUIESCE_LOCAL_STATE" ] && printf '%s\n' "$id" >> "$QUIESCE_LOCAL_STATE"
         if quiesce_do_freeze "$id" qemu; then
             # The clock starts when the FIRST guest is actually frozen, not when
             # we start asking. Measured on pve1: `fsfreeze-freeze` on a Windows
@@ -2900,6 +2992,12 @@ quiesce_freeze_pending() {
             QUIESCE_FROZEN+=("qemu:$id")
             log 1 "Quiesce: froze VM $id via qemu-guest-agent"
         else
+            # A-W1 (audit 2026-12-04): a freeze that RETURNED an error (a timeout while a
+            # slow VSS engaged) can still leave the guest frozen, and only guests on
+            # QUIESCE_FROZEN are thawed later. The guest was not frozen when this run
+            # started (checked in quiesce_prepare), so a freeze here is ours: thaw it now,
+            # best effort -- a thaw of a guest that is not frozen changes nothing.
+            quiesce_do_thaw "$id" || log 1 "Quiesce: thaw of VM $id after its failed freeze did not succeed (it was most likely never frozen)"
             # Guests frozen earlier in this same loop are still frozen here, so
             # the gate thaws before it agrees to anything.
             log 0 "Quiesce: VM $id did not respond to fsfreeze-freeze (agent missing, disabled or busy) -- -q asked for a frozen snapshot and this would not be one."
@@ -3236,6 +3334,7 @@ quiesce_thaw_all() {
         esac
     done
     QUIESCE_FROZEN=("${left[@]}")
+    quiesce_local_deadman_sync
     QUIESCE_HANDLED=()
     QUIESCE_PENDING_VMS=()
     QUIESCE_FREEZE_EPOCH=0
@@ -3660,6 +3759,9 @@ for id in $pending_vms; do
         echo "$id" >> "$frozen_file"
         echo "QLOG froze VM $id via qemu-guest-agent"
     else
+        # A-W1: a failed freeze can still leave the guest frozen; it is not on the list
+        # the trap thaws, so it is thawed here, best effort.
+        gq_thaw "$id" || echo "QLOG thaw of VM $id after its failed freeze did not succeed (most likely it was never frozen)"
         echo "QERR VM $id did not respond to fsfreeze-freeze (agent missing, disabled or busy)" >&2
         exit 5
     fi

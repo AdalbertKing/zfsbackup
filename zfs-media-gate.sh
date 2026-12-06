@@ -198,6 +198,7 @@ command -v zpool >/dev/null || { echo "zfs-media-gate: 'zpool' not found in PATH
 
 STATE_DIR="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}"
 SEEN="$STATE_DIR/$LABEL.last-seen"
+WATCHED="$STATE_DIR/$LABEL.watched-since"   # first age check without any copy (#104)
 OURS="$STATE_DIR/$LABEL.imported-by-us"
 SCRUBREC="$STATE_DIR/$LABEL.scrub"     # <epoch> <done|paused|failed> <errors> <health> (owner note #29)
 # <epoch> <failed|refused>: the last export of this medium by a detach did not happen. Removed
@@ -458,7 +459,7 @@ CURRENT="$STATE_DIR/$LABEL.current"
 # own and would have exported it in the middle of that copy.
 #
 # So attach records which run holds the medium: the pid of the bracket's subshell
-# (attach and detach are both its children, so $PPID names the run) and that
+# (attach's parent, $PPID; detach runs in the outer one, see clear_running) and that
 # process's start time, so a reused pid is not mistaken for it. Another run of the
 # same label meets a live holder and stops: attach exits 75 before it touches the
 # disk (zfs-job reports 75 as a skipped run, a WARN, not a failure), its detach
@@ -481,9 +482,19 @@ running_holder() {   # -> "pid since" of a LIVE run holding this medium, or noth
     return 0
 }
 running_since() { date -d "@${1#* }" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "${1#* }"; }
-clear_running() {   # only this run's record
+# #107 (a firm's replica, 2026-12-04; every replica on the lab too): the cron bracket runs
+# attach in an INNER subshell (the one that turns TERM into rc 143) and detach in the OUTER
+# one, so detach's $PPID is never the holder attach recorded -- by detach time that holder
+# has ended -- and the record stayed after every run. Harmless to the guard (a dead holder is
+# ignored), but it named a pid that is long gone. So detach removes the record when it is
+# this run's OR when its run is no longer alive, under attach's lock: a live holder's record
+# (another run that claimed the medium meanwhile) is never touched.
+clear_running() {   # this run's record, or one whose run has ended
+    [ -e "$RUNNING" ] || return 0
+    { exec 9>>"$RUNNING.lock" && flock -w 30 9; } 2>/dev/null || return 0
     local h; h=$(running_holder)
-    [ "${h%% *}" = "$PPID" ] && rm -f "$RUNNING" 2>/dev/null
+    { [ -z "$h" ] || [ "${h%% *}" = "$PPID" ]; } && rm -f "$RUNNING" 2>/dev/null
+    exec 9>&-
     return 0
 }
 # STOPPING A HUNG COPY (#46b, owner 2026-11-29: a GUI button, and the monitor by itself at
@@ -753,8 +764,33 @@ if [ "$VERB" = age ]; then
         exit "$_rc"
     fi
     if [ -z "$_at" ]; then
-        echo "WARNING replica=$LABEL pool=$POOL -- no copy has ever been recorded for this medium (warn=$AGE_WARN crit=$AGE_CRIT)"
-        exit 1
+        # NO COPY YET (owner #104, 2026-12-04): a new replica was WARNING from its first
+        # minute, before it could have run once (Site-X: 68 rows of it in one report).
+        # Its age is counted from the first time this monitor watched it, kept in
+        # <label>.watched-since; the same warn/crit then apply. An unwritable state
+        # directory keeps the old answer: WARNING at once.
+        _ws=""
+        [ -r "$WATCHED" ] && { _ws=$(head -1 "$WATCHED" 2>/dev/null); case "$_ws" in ''|*[!0-9]*) _ws="" ;; esac; }
+        if [ -z "$_ws" ]; then
+            _ws=$(date +%s)
+            { mkdir -p "$STATE_DIR" && echo "$_ws" > "$WATCHED"; } 2>/dev/null || _ws=""
+        fi
+        if [ -z "$_ws" ]; then
+            echo "WARNING replica=$LABEL pool=$POOL -- no copy has ever been recorded for this medium (warn=$AGE_WARN crit=$AGE_CRIT)"
+            exit 1
+        fi
+        _age=$(( $(date +%s) - _ws ))
+        _when=$(date -d "@$_ws" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$_ws")
+        _d=$(( _age / 86400 )); _h=$(( (_age % 86400) / 3600 ))
+        if [ "$_age" -ge "$_c" ]; then _v=CRITICAL; _rc=2
+        elif [ "$_age" -ge "$_w" ]; then _v=WARNING; _rc=1
+        else _v=OK; _rc=0; fi
+        if [ "$_rc" -eq 0 ]; then
+            echo "OK replica=$LABEL pool=$POOL -- no copy yet; watched since $_when age=${_d}d${_h}h (warn=$AGE_WARN crit=$AGE_CRIT)"
+        else
+            echo "$_v replica=$LABEL pool=$POOL -- no copy has ever been recorded for this medium; watched since $_when age=${_d}d${_h}h (warn=$AGE_WARN crit=$AGE_CRIT)"
+        fi
+        exit "$_rc"
     fi
     _age=$(( $(date +%s) - _at ))
     _when=$(date -d "@$_at" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$_at")
@@ -898,7 +934,7 @@ forget)
     # (.running, .imported-by-us, the lock); an imported pool keeps the marker that
     # lets a later export call it ours.
     h=$(running_holder)
-    rm -f "$SEEN" "$SYNCED" "$CURRENT" 2>/dev/null
+    rm -f "$SEEN" "$SYNCED" "$CURRENT" "$WATCHED" 2>/dev/null
     if [ -n "$h" ]; then
         say "a copy of '$LABEL' is running since $(running_since "$h") (pid ${h%% *}); its run records in $STATE_DIR stay until it ends."
         emit forget_running; exit 75
@@ -1340,7 +1376,16 @@ EOF
     while IFS= read -r _qd; do
         say "USB disk $_qd (usb-storage default is 2; lost at every unplug, so set at every attach)"
     done < <(usb_queue_raise)
-    if ! zpool import ${IMPORT_DIRS[@]+"${IMPORT_DIRS[@]}"} "${IMPORT_ID:-$POOL}" 2>/dev/null; then
+    if ! _imp_err="$(zpool import ${IMPORT_DIRS[@]+"${IMPORT_DIRS[@]}"} "${IMPORT_ID:-$POOL}" 2>&1 >/dev/null)"; then
+        # A-M1 (audit 2026-12-04): every failed import read as "not here, nothing is wrong"
+        # (exit 1, no alarm). But the scan above SAW a pool of this name ($cand): a damaged
+        # pool, a missing vdev or newer ZFS features look exactly like an unplugged disk, and
+        # only the age monitor noticed, days later. A medium the scan sees and that will not
+        # import is a FAILURE, said with ZFS's own words.
+        if [ "${cand:-0}" -ge 1 ]; then
+            say "FAILED: medium '$POOL' for '$LABEL' IS in the slot (the scan sees it), but 'zpool import' refused it: $(printf '%s' "$_imp_err" | head -2 | tr '\n' ' ')-- nothing was run. Check the disk: zpool import; dmesg. It is not just unplugged."
+            emit failed; exit 2
+        fi
         last="never"; [ -r "$SEEN" ] && last="$(cat "$SEEN" 2>/dev/null)"
         say "SKIPPED: medium '$POOL' for '$LABEL' is not here (last seen: $last). Nothing was run and nothing is wrong -- plug it in and the next run catches up."
         emit skipped_absent; exit 1

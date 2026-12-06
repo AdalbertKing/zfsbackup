@@ -46,7 +46,7 @@ DONE=0
 trap 'rm -rf "$TMPD"' EXIT
 
 # st.tsv: stan, profil, profil źródła, peer, datasety, lustro, cel; prof.tsv: nazwa <TAB> opis (bez
-# ukrytych i pochodnych -src-); prof.json.tiers: szczeble do okna retencji źródła;
+# ukrytych); prof.json.tiers: szczeble do okna retencji źródła;
 # hfile.txt: plik ukrytego szablonu tej relacji (jeśli jest).
 load_lists() {
     # --no-render (W1, 2026-10-12): z renderowaniem list-profiles trwal na pve9b 16,6 s,
@@ -85,7 +85,7 @@ with open(tmpd + "/prof.json.tiers", "w", encoding="utf-8", newline="\n") as tf,
                     tf.write("%s\t%s\t%s\t%s\tretain:%s\n" % (n, t.get("name", "-"), t.get("pattern") or "-", m.group(2), m.group(1)))
         if n == hname:
             hf.write((p.get("file") or "") + "\n")
-        if not n or "-src-" in n or p.get("hidden"):
+        if not n or p.get("hidden"):
             continue
         w = tui.profile_words(p)
         rows.append((n, w["retention"], w["mech"]))
@@ -198,8 +198,12 @@ fi
 # w każdym rodzaju relacji: drzewo -> pozycje (basket_entries) -> jedno set-datasets.
 RECURSION=flat; BASKET_NO_MODE=1; BASKET_NO_EXC=0
 title() { T 'Zmień relację %s -- %s' "$NAME" "$2"; }
+no_template() {   # A-B62: set-tiers zeruje PROFILE; stary ukryty szablon relacji to też nie wybrany szablon
+    [ -z "$CUR_P" ] || [ "$CUR_P" = "$HNAME" ]
+}
 cur_words() {   # słowa o obecnym szablonie celu
-    if [ "$CUR_P" = "$HNAME" ]; then echo "$(T 'własne ustawienia relacji (tabela szczebli)')"; else echo "${CUR_P:-$(T '<nie zapisany>')}"; fi
+    if no_template; then echo "$(T 'bez szablonu')"
+    else echo "$CUR_P"; fi
 }
 
 # X24 (właściciel 2026-10-14): "szablon nadpisuje zmiany -- to logiczne. Brać liczby z
@@ -413,7 +417,13 @@ harm_flow() {
             wt --title "$(T 'Harmonogram i retencja')" --msgbox "$(T 'Nic nie zmieniono -- relacja zostaje, jak jest.')" 8 "$W"
             PROFILE="$SAVE_P"; CUR_S="$SAVE_S"; return 0
         fi
-        ARGV=("$ZB" set-tiers "$NAME" ${RARGS[@]+"${RARGS[@]}"} ${SARGS[@]+"${SARGS[@]}"})
+        # A-L2 (lab pve10, 2026-12-04): źródło "tyle samo co w kopii" zostawało przy starych liczbach,
+        # gdy tabela celu je zmieniała (cel 14, źródło dalej 30). MIRR = te same liczby dla źródła
+        # w szczeblach, w których źródło trzymało dziś tyle samo co cel; okno źródła (SARGS) po nich.
+        local -a MIRR=()
+        [ "$SNAPONLY" -eq 1 ] || [ "$NOCOPY" -eq 1 ] || [ "${#RARGS[@]}" -eq 0 ] \
+            || mapfile -t MIRR < <(mirror_src_ops "$TMPD/rt.json" "${RARGS[@]}" ${SARGS[@]+"${SARGS[@]}"})
+        ARGV=("$ZB" set-tiers "$NAME" ${RARGS[@]+"${RARGS[@]}"} ${MIRR[@]+"${MIRR[@]}"} ${SARGS[@]+"${SARGS[@]}"})
         info "$T_CHG" "$(T 'Liczę plan (cały config przez generator)...')"
         if ! "${ARGV[@]}" --plan >"$TMPD/plan.txt" 2>&1; then
             wt --title "$(T 'Polecenie odmówiło -- nic nie zmieniono')" --msgbox "$(verb_refusal "$TMPD/plan.txt" | fold -s -w $((W - 6)))" 12 "$W"
@@ -423,13 +433,15 @@ harm_flow() {
             [ -n "$only_src" ] && hs=2 || hs=1; continue
         fi
         { echo "$(T 'PLAN -- nic jeszcze nie zostało zmienione:')"; echo
+          # A-L6 (lab pve10, 2026-12-04): zmiana tabeli odpina relację od szablonu (A-B62) -- mówimy to.
+          no_template || { echo "$(Tv 'Po tej zmianie relacja nie ma szablonu (dotąd: $CUR_P).' '$CUR_P' "$CUR_P")$([ "$SNAPONLY" -eq 1 ] || echo " $(T 'Szablon z jej ustawień zapisze klawisz s w oknie relacji.')")"; echo; }
           sed -n '/^Relation .* -- tiers:/,/^plan only/p' "$TMPD/plan.txt" | grep -v '^plan only'
           echo
           grep -E '^ +[-+][0-9*]' "$TMPD/plan.txt" | grep -v 'check-snap-age' | sed -E 's/profile__[^ ]*__//; s|/[^ ]*/zfs-job\.sh "([^"]*)".* (-[HDWMY][0-9]+) *$|\1  \2|; t; s|/[^ ]*/zfs-job\.sh "([^"]*)".*|\1|' | head -40
           echo
           echo "Komenda:  $(for a in "${ARGV[@]}"; do printf '%s ' "$(shq "$a")"; done)--yes"; } >"$TMPD/plan2.txt"
         # Plan przeszedł -- zmiana czeka na liście ("Zapisz zmiany" wykona wszystko razem).
-        P_TIERS=(${RARGS[@]+"${RARGS[@]}"} ${SARGS[@]+"${SARGS[@]}"}); cp "$TMPD/plan2.txt" "$TMPD/p_tiers.txt"
+        P_TIERS=(${RARGS[@]+"${RARGS[@]}"} ${MIRR[@]+"${MIRR[@]}"} ${SARGS[@]+"${SARGS[@]}"}); cp "$TMPD/plan2.txt" "$TMPD/p_tiers.txt"
         P_RARGS=(${RARGS[@]+"${RARGS[@]}"})   # tabela celu otwarta drugi raz startuje od nich
         P_SARGS=(${SARGS[@]+"${SARGS[@]}"})
         P_EDIT=(); P_FP=""
@@ -486,6 +498,72 @@ eng_pick() {   # <tytuł> <tekst> <domyślny tag> <tag> <opis> ... -> wybór w W
 # Karta (U65, pve10 2026-10-22): ile trzyma źródło -- z CONFIGU (show-tiers), nie z nazwy
 # profilu źródła: zmiana tabelą (set-tiers) zmienia liczby, a nazwa zostaje, i karta mówiła
 # "tyle samo co w kopii" przy źródle trzymającym 72 z 168. Raz na okno.
+# #94 (lab, 2026-12-03): what the relation keeps NOW, from the config (show-tiers), in the words
+# the template list uses ("trzyma 24 godz., 7 dni, 3 lata [N najnowszych]"). Copy side; a
+# relation without one (local or remote snapshots) keeps on the source.
+cfg_words() {
+    [ -s "$TMPD/tiers.json" ] || "$ZB" show-tiers "$NAME" --json >"$TMPD/tiers.json" 2>/dev/null || { rm -f "$TMPD/tiers.json"; return 0; }
+    "$PY" - "$TMPD/tiers.json" "$HERE/tui/zfs-tui.py" <<'PYEOF' 2>/dev/null | tr -d '\r'
+import json, sys, importlib.util
+spec = importlib.util.spec_from_file_location("zfs_tui", sys.argv[2])
+tui = importlib.util.module_from_spec(spec); spec.loader.exec_module(tui)
+tui.load_lang(tui.ui_lang())
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+tiers = d.get("target") or d.get("source") or []
+if tiers:
+    w = tui.profile_words({"tiers": tiers, "mechanism": tiers[0].get("mechanism", "")})
+    print("%s [%s]" % (w["retention"], w["mech"]))
+PYEOF
+}
+
+# Słowa tabeli celu PO oczekującej zmianie (P_RARGS) -- config relacji (show-tiers) z nałożonymi
+# słowami set-tiers. Dodany szczebel bez liczby dostaje liczbę domyślną tabeli (CANON w
+# tui/template.sh; set-tiers --add-tier daje tę samą).
+rargs_words() {
+    [ "${#P_RARGS[@]}" -gt 0 ] || return 0
+    cfg_words >/dev/null   # tworzy $TMPD/tiers.json
+    [ -s "$TMPD/tiers.json" ] || return 0
+    "$PY" - "$TMPD/tiers.json" "$HERE/tui/zfs-tui.py" "${P_RARGS[@]}" <<'PYEOF' 2>/dev/null | tr -d '\r'
+import json, sys, copy, importlib.util
+spec = importlib.util.spec_from_file_location("zfs_tui", sys.argv[2])
+tui = importlib.util.module_from_spec(spec); spec.loader.exec_module(tui)
+tui.load_lang(tui.ui_lang())
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+tiers = [copy.deepcopy(t) for t in (d.get("target") or d.get("source") or [])]
+mech = tiers[0].get("mechanism", "") if tiers else ""
+dflt = {"hourly": "24", "daily": "7", "weekly": "4", "monthly": "12", "yearly": "5"}
+order = ["hourly", "daily", "weekly", "monthly", "yearly"]
+def find(n):
+    return next((t for t in tiers if t.get("name") == n), None)
+cur = None
+for a in sys.argv[3:]:
+    k, _x, v = a.partition("=")
+    if k in ("--tier", "--add-tier"):
+        cur = find(v)
+        if cur is None and k == "--add-tier":
+            cur = {"name": v, "keep": dflt.get(v, ""), "retain": ""}
+            if mech == "age" and v[:1]:
+                cur = {"name": v, "keep": "", "retain": "-%s%s" % (v[:1], dflt.get(v, ""))}
+            tiers.append(cur)
+    elif k == "--drop-tier":
+        tiers = [t for t in tiers if t.get("name") != v]; cur = None
+    elif k in ("--src-tier", "--add-src-tier", "--drop-src-tier"):
+        cur = None
+    elif k == "--keep" and cur is not None:
+        cur["keep"], cur["retain"] = v, ""
+    elif k == "--retain" and cur is not None:
+        cur["retain"], cur["keep"] = v, ""
+    elif k == "--method":
+        mech = v
+tiers.sort(key=lambda t: order.index(t["name"]) if t.get("name") in order else 99)
+if tiers:
+    w = tui.profile_words({"tiers": tiers, "mechanism": mech})
+    r, pre = w["retention"], tui._(u"trzyma %s") % ""
+    if pre and r.startswith(pre):
+        r = r[len(pre):]   # bez "trzyma": wiersz menu ucina koniec (~47 znaków), liczby mają się zmieścić
+    print("%s [%s]" % (r, w["mech"]))
+PYEOF
+}
 srcret_words() {
     [ -s "$TMPD/tiers.json" ] || "$ZB" show-tiers "$NAME" --json >"$TMPD/tiers.json" 2>/dev/null || { rm -f "$TMPD/tiers.json"; echo "?"; return 0; }
     "$PY" - "$TMPD/tiers.json" <<'PYEOF' 2>/dev/null | tr -d '\r' || echo "?"
@@ -826,9 +904,16 @@ while :; do
     fi
     _sz="$(cur_words)"
     _pw="$(awk -F'\t' -v n="$CUR_P" '$1==n{print $2; exit}' "$TMPD/prof.tsv" 2>/dev/null | sed -e "s/^$CUR_P  *//" -e 's/  */ /g')"
+    no_template && _pw="$(cfg_words)"   # A-B62: bez szablonu słowa idą z configu relacji
     [ -n "$_pw" ] && _sz="$_sz -- $_pw"
     [ "${#P_EDIT[@]}" -gt 0 ] && [ -z "$P_FP" ] && _sz="$(cur_words) -> $P_EDIT_WORDS $_zm"
-    [ "${#P_RARGS[@]}" -gt 0 ] && _sz="$_sz, $(T tabela) $_zm"
+    # A-L15 (lab pve10, 2026-12-04): oczekująca zmiana tabeli pokazywała liczby SPRZED zmiany
+    # ("d7h24 -- trzyma 24 h, 7 dni, tabela [zmiana]"). Teraz stan PO zmianie -- bez szablonu (A-B62).
+    if [ "${#P_RARGS[@]}" -gt 0 ]; then
+        _pw="$(rargs_words)"
+        # Krótko i liczby najpierw: wiersz menu ucina koniec (~47 znaków, pve10 2026-12-04).
+        _sz="$_zm $(T 'bez szablonu')${_pw:+: $_pw}"
+    fi
     # U65 (uwaga 3: "Silnik: jak w configu -- nie wiadomo co"): wartości słowami, nie "jak w configu".
     _sr="$(srcret_words)"
     [ "${#P_SARGS[@]}" -gt 0 ] && _sr="$_sr -> $(sargs_words) $_zm"
@@ -913,18 +998,27 @@ while :; do
             [ -t 0 ] && read -r _
             exit "$RC" ;;
         zapisz)
-            # Z RELACJI SZABLON (właściciel 2026-10-09): kopia jej szablonu celu pod nową
-            # nazwą, zwykła (bez znaku "ukryty") -- pojawi się na F5 i w kreatorze.
-            [ -n "$CUR_P" ] || { wt --title "$(T 'Brak szablonu')" --msgbox "$(Tv 'Relacja '\''$NAME'\'' nie ma zapisanego szablonu -- nie ma czego skopiować.' '$NAME' "$NAME")" 8 "$W"; continue; }
+            # B4 (audyt 2026-12-04): relacja samych migawek nie ma bloku [relation:] -- silnik
+            # (save-profile --from-relation) nie zbuduje z niej szablonu. Mówimy to od razu.
+            if [ "$SNAPONLY" -eq 1 ]; then
+                wt --title "$(T 'Zapisz jako szablon')" --msgbox "$(Tv 'Relacja $NAME robi same migawki zdalne -- szablonu z jej ustawień nie da się zapisać. Szablony dotyczą kopii.' '$NAME' "$NAME")" 8 "$W"
+                [ "$DIRECT" = 1 ] && exit 0; continue
+            fi
+            # Z RELACJI SZABLON (właściciel 2026-10-09): nowy, zwykły szablon (pojawi się na
+            # F5 i w kreatorze). A-B4 (audyt 2026-12-04): z tego, co relacja robi TERAZ
+            # (jej blok w configu), nie z pliku szablonu, z którego kiedyś powstała.
+            # A-L13 (lab pve10, 2026-12-04): bez szablonu zdanie kończyło się "teraz: bez szablonu" --
+            # mówimy, co relacja trzyma (jej config), nazwa szablonu tylko gdy config nieczytelny.
+            _sw="$(cfg_words)"; [ -n "$_sw" ] || _sw="$(cur_words)"
             wt --title "$(T 'Zapisz jako szablon')" --ok-button "$(T Dalej)" --cancel-button "$(T Wstecz)" \
-               --inputbox "$(Tv 'Nazwa nowego szablonu (litery, cyfry, . _ -).\nTrzyma i robi migawki tak jak relacja $NAME teraz: $(cur_words).' '$NAME' "$NAME" '$(cur_words)' "$(cur_words)")" 10 "$W" "$NAME-$(T szablon)" || continue
+               --inputbox "$(Tv 'Nazwa nowego szablonu (litery, cyfry, . _ -).\nTrzyma i robi migawki tak jak relacja $NAME teraz: $(cur_words).' '$NAME' "$NAME" '$(cur_words)' "$_sw")" 10 "$W" "$NAME-$(T szablon)" || continue
             n="${WT_OUT// /}"
             case "$n" in ''|-*|*[!A-Za-z0-9._-]*) wt --title "$(T 'Zła nazwa')" --msgbox "$(Tv ''\''$WT_OUT'\'' -- tylko litery, cyfry, kropka, myślnik, podkreślenie; na początku nie myślnik.' '$WT_OUT' "$WT_OUT")" 8 "$W"; continue ;; esac
             if awk -F'\t' -v n="$n" '$1==n{f=1} END{exit !f}' "$TMPD/prof.tsv"; then
                 wt --title "$(T 'Nazwa zajęta')" --msgbox "$(Tv 'Szablon '\''$n'\'' już jest. Podaj inną nazwę.' '$n' "$n")" 8 "$W"; continue
             fi
             info "$(T 'Zapisz jako szablon')" "$(Tv 'Zapisuję szablon $n...' '$n' "$n")"
-            if out=$("$ZB" save-profile "--from=$CUR_P" "--as=$n" "--description=$(Tv 'Ustawienia relacji $NAME' '$NAME' "$NAME")" 2>&1); then
+            if out=$("$ZB" save-profile "--from-relation=$NAME" "--as=$n" "--description=$(Tv 'Ustawienia relacji $NAME' '$NAME' "$NAME")" 2>&1); then
                 wt --title "$(T 'Szablon zapisany')" --msgbox "$(Tv 'Szablon '\''$n'\'' zapisany -- jest na F5 i w kreatorze nowej relacji.' '$n' "$n")" 8 "$W"
                 load_lists
             else
@@ -1030,6 +1124,8 @@ while :; do
             continue 2
         fi
         { echo "$(T 'PLAN -- nic jeszcze nie zostało zmienione:')"; echo
+          # A-L6 (lab pve10, 2026-12-04): zmiana tabeli odpina relację od szablonu (A-B62) -- mówimy to.
+          no_template || { echo "$(Tv 'Po tej zmianie relacja nie ma szablonu (dotąd: $CUR_P).' '$CUR_P' "$CUR_P")$([ "$SNAPONLY" -eq 1 ] || echo " $(T 'Szablon z jej ustawień zapisze klawisz s w oknie relacji.')")"; echo; }
           sed -n '/^Relation .* -- tiers:/,/^plan only/p' "$TMPD/plan.txt" | grep -v '^plan only'
           echo
           grep -E '^ +[-+][0-9*]' "$TMPD/plan.txt" | grep -v 'check-snap-age' | head -40
@@ -1104,8 +1200,15 @@ for l in lines:
 # Uruchom (zmierzone jazdą po pty na pve10, 2026-10-07). Monitory bez zmian
 # rytmu (*/15) nie są wypisywane.
 crontab = False
-gone = 0
+gone = []
 new = []
+def job(body):
+    f = body.split()
+    m = re.search(r'zfs-job\.sh "([^"]*)"', body)
+    lbl = m.group(1).split(" ", 1)[-1] if m else "?"
+    lbl = re.sub(r"^profile__.*?__", "", lbl)
+    r = re.search(r'\s(-[HDWMY]\d+)\s*$', body)
+    return lbl, "  %-14s %s%s" % (" ".join(f[:5]), lbl, ("  " + r.group(1)) if r else "")
 for l in lines:
     if "what will change in the crontab" in l:
         crontab = True; continue
@@ -1115,25 +1218,24 @@ for l in lines:
     body = l.strip()[1:]
     if "check-snap-age" in body:
         continue
-    if sign == "-":
-        gone += 1
-        continue
-    f = body.split()
-    when = " ".join(f[:5])
-    m = re.search(r'zfs-job\.sh "([^"]*)"', body)
-    lbl = m.group(1).split(" ", 1)[-1] if m else "?"
-    lbl = re.sub(r"^profile__.*?__", "", lbl)
-    r = re.search(r'\s(-[HDWMY]\d+)\s*$', body)
-    new.append("  %-14s %s%s" % (when, lbl, ("  " + r.group(1)) if r else ""))
+    (gone if sign == "-" else new).append(job(body))
+# A-L10 (lab pve10, 2026-12-04): zadania, które znikają bez następcy (szczebel, którego nowy
+# szablon nie ma), były tylko liczbą -- admin nie widział, że odpada tygodniowe.
+kept = {lbl for lbl, _x in new}
+dropped = [x for lbl, x in gone if lbl not in kept]
 # W18 (kampania 2026-11-03): zmiana, ktora tylko DODAJE szczeble, nie usuwa zadnej linii --
 # "zastepuja 0 dotychczasowych" bylo prawda, ale czytalo sie jak blad.
 if new and not gone:
     print(u"\n" + _(u"Nowe zadania tej relacji (dotychczasowe zostają bez zmian):"))
-elif new or gone:
-    print(u"\n" + (_(u"Zadania tej relacji po zmianie (zastępują %d dotychczasowych):") % gone))
-    for x in new:
+elif new:   # same znikające: bez nagłówka nad pustą listą (A-L10, na żywo)
+    print(u"\n" + (_(u"Zadania tej relacji po zmianie (zastępują %d dotychczasowych):") % len(gone)))
+for _l, x in new:
+    print(x)
+if dropped:
+    print(u"\n" + _(u"Znikają (bez następcy w nowym planie):"))
+    for x in dropped:
         print(x)
-else:
+if not new and not gone:
     print(u"\n" + _(u"Zadania w cronie: bez zmian."))
 PYEOF
     if [ "$ACTION" = szablon ] && [ -s "$TMPD/srcwarn.txt" ] && [ "${#SARGS[@]}" -eq 0 ]; then
@@ -1143,16 +1245,11 @@ PYEOF
         { echo; echo "$(T 'Zmiany w tabeli szczebli:')"; cat "$TMPD/rargs.plan"; } >>"$TMPD/plan2.txt"
     fi
     # X6 (właściciel 2026-10-12): RĘCZNA ZMIANA CONFIGU przepadała bez słowa -- sekcje
-    # relacji powstają od nowa z jej szablonu. Plan z OBECNYMI ustawieniami relacji (nic
-    # nie zmienione w oknie) powinien nie zmieniać crona; to, co zmienia, to ręczne zmiany
-    # w configu, które Uruchom nadpisze. Mówimy to na górze planu, przed Uruchom.
-    # (2.0: GUI czyta config i aktualizuje szablon relacji -- w obie strony.)
+    # relacji powstają od nowa z szablonu. Mówimy na górze planu, co Uruchom zmieni.
+    # B5 (audyt 2026-12-04): wzorcem jest szablon WYBRANY w tym oknie (plan.txt), nie ten
+    # z rekordu -- nazwa w rekordzie mówi tylko, z czego relacja powstała.
     : >"$TMPD/hand.txt"
-    # U136: szablon fastprune przepisany pod ten plan -- porównanie z nim pokazałoby naszą własną
-    # zmianę jako "ręczną"; ręczne zmiany configu sprawdza wtedy zwykła zmiana szablonu.
-    if "$ZB" edit-relation "$NAME" "--profile=$CUR_P" "--source-profile=${CUR_S#-}" --plan >"$TMPD/base.txt" 2>&1; then
-        "$PY" "$HERE/tui/hand-edits.py" "$TMPD/base.txt" "$NAME" >"$TMPD/hand.txt" 2>/dev/null || : >"$TMPD/hand.txt"
-    fi
+    "$PY" "$HERE/tui/hand-edits.py" "$TMPD/plan.txt" "$NAME" >"$TMPD/hand.txt" 2>/dev/null || : >"$TMPD/hand.txt"
     if [ -s "$TMPD/hand.txt" ]; then
         { head -1 "$TMPD/plan2.txt"; echo; cat "$TMPD/hand.txt"; tail -n +2 "$TMPD/plan2.txt"; } >"$TMPD/plan3.txt" && mv "$TMPD/plan3.txt" "$TMPD/plan2.txt"
     fi

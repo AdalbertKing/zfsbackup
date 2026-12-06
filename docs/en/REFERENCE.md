@@ -310,6 +310,12 @@ identifier, if any). Nothing else on the source touches them, so exactly one boo
 [Bookmark pruning](#bookmark-pruning) for cleaning those up. Under `-r` (one atomic stream) the
 engines keep no bookmark.
 
+**A limit of `-r` that follows from this** (from the code, not measured): a
+recursive pull or push has no bookmark to fall back on, so after a long break, when the target's
+newest snapshots are gone from the source, the older common snapshot is the base again, and
+`zfs recv -F` discards the target's snapshots newer than it (the run logs "discarding"). A copy that
+must keep those snapshots should run without `-r` (`--recursive=flat`, a job per dataset).
+
 The same mechanism saves an active replica on a node that is a Proxmox VE replication (`pvesr`) target.
 pvesr's receive (`zfs recv -F`) destroys the replica's own snapshot on that node but leaves the
 bookmark, so the next copy continues from the bookmark as one increment (measured 2026-11-07 with
@@ -1137,7 +1143,13 @@ it alarms on a healthy job every cycle and is refused.
 **`ssh_flags = <-p/-k/-c/-K/-O only>`** gives a `[prune:]` or `[prune-bookmarks:]` section's remote
 scope `delsnaps.sh`'s ssh options (port, known_hosts, cipher, private key, extra `-o`). It is
 deliberately narrow: `-R`/`-F`/`-B`/`-n` are rejected because they have their own field
-(`recursive=`/`clear_cut=`) or section type (`-B` is what `[prune-bookmarks:]` is). On a scope with
+(`recursive=`/`clear_cut=`) or section type (`-B` is what `[prune-bookmarks:]` is). Each option takes
+exactly one value: a port is a number, any other value only letters, digits and `. _ / @ : = , + -`
+(the value is written into the cron line). An `-O` in a config -- here and in `flags` -- may set only
+these ssh options (any letter case): `HostKeyAlias`, `GlobalKnownHostsFile=/dev/null`, `CheckHostIP`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `ControlMaster`, `ControlPersist`, `IPQoS`, `AddressFamily`, `Port`, `Compression`. The engines put `-O` first, and ssh keeps
+the first value, so anything else could switch off the pinned host-key check or run a command
+(`StrictHostKeyChecking`, `ProxyCommand`, ...); the engines' own `-O` on the command line is not
+limited. On a scope with
 no `:` it is a warning, not a rejection. The use for `[prune-bookmarks:]`: a `snapget.sh` pull's
 bookmarks accumulate on the *remote* source, so cleaning one up needs to reach that host. Two
 remote scopes that share schedule, pattern, age and recursion but have different `ssh_flags` do

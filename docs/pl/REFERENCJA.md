@@ -311,6 +311,12 @@ na parę (cel, identyfikator) się kumuluje, aż cel zostanie wycofany; o ich sp
 [Prune bookmarków](#prune-bookmarków). Przy `-r` (jeden atomowy strumień) silniki nie trzymają
 żadnego bookmarka.
 
+**Ograniczenie `-r`, które z tego wynika** (z kodu, bez pomiaru): pobieranie
+lub wysyłanie rekurencyjne nie ma zakładki w zapasie. Po dłuższej przerwie, gdy najnowszych migawek
+celu nie ma już na źródle, bazą znów jest starsza wspólna migawka, a `zfs recv -F` usuwa z celu
+migawki nowsze od niej (bieg zapisuje to jako „discarding”). Kopia, która musi je zachować, powinna
+iść bez `-r` (`--recursive=flat`, zadanie na każdy dataset).
+
 To samo ratuje aktywną replikę na węźle, który jest celem replikacji Proxmox VE (`pvesr`). Odbiór
 pvesr (`zfs recv -F`) kasuje na tym węźle własną migawkę repliki, ale bookmark zostawia, więc
 następna kopia idzie przyrostem z bookmarka (zmierzone 2026-11-07 na prawdziwym pvesr, PVE 7.4).
@@ -1154,7 +1160,13 @@ cyklu i jest odrzucany.
 **`ssh_flags = <tylko -p/-k/-c/-K/-O>`** daje zdalnemu zakresowi sekcji `[prune:]` lub
 `[prune-bookmarks:]` opcje ssh `delsnaps.sh` (port, known_hosts, szyfr, klucz prywatny, dodatkowe
 `-o`). Jest celowo wąskie: `-R`/`-F`/`-B`/`-n` są odrzucane, bo mają własne pole
-(`recursive=`/`clear_cut=`) albo własny typ sekcji (`-B` to właśnie `[prune-bookmarks:]`). Na zakresie
+(`recursive=`/`clear_cut=`) albo własny typ sekcji (`-B` to właśnie `[prune-bookmarks:]`). Każda opcja
+ma dokładnie jedną wartość: port to liczba, pozostałe wartości tylko litery, cyfry i `. _ / @ : = , + -`
+(wartość trafia do linii crona). `-O` w configu -- tu i w `flags` -- może ustawić tylko te opcje ssh
+(wielkość liter dowolna): `HostKeyAlias`, `GlobalKnownHostsFile=/dev/null`, `CheckHostIP`, `ConnectTimeout`, `ConnectionAttempts`, `ServerAliveInterval`, `ServerAliveCountMax`, `ControlMaster`, `ControlPersist`, `IPQoS`, `AddressFamily`, `Port`, `Compression`. Silniki dają `-O` na początek, a ssh bierze pierwszą
+wartość, więc każda inna mogłaby wyłączyć przypięty klucz hosta albo uruchomić polecenie
+(`StrictHostKeyChecking`, `ProxyCommand`, ...); własne `-O` silników w linii poleceń nie jest
+ograniczone. Na zakresie
 bez `:` jest to ostrzeżenie, a nie odrzucenie. Zastosowanie dla `[prune-bookmarks:]`: bookmarki
 pobrania `snapget.sh` gromadzą się na *zdalnym* źródle, więc ich wyczyszczenie wymaga dotarcia do
 tego hosta. Dwa zdalne zakresy, które mają ten sam harmonogram, wzorzec, wiek i rekursję, ale różne
