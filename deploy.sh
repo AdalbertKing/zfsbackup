@@ -4417,7 +4417,17 @@ do_pause() {
 # silently discarded that line by installing the saved pre-pause crontab over
 # it. The check is now byte-exact against the placeholder text saved
 # alongside the state at pause time (F1's ph_state), not a substring search.
-do_resume_one() {   # <user>  -> 0 resumed, 1 nothing to resume or failed
+# REV-20261206-B02 F2 (design 2d75c732): a resume makes paused jobs run again, so it takes the
+# cross-account inventory lock BEFORE the per-account lock, and lib-cron's cron_write refuses a
+# job another account holds. A refusal writes nothing: the paused lines and the saved state stay.
+do_resume_one() {   # <user>
+    cron_inventory_lock || { warn "$1: $CRON_ERR -- nothing resumed, the saved pause state is kept"; return 1; }
+    local _rc=0
+    do_resume_one_locked "$@" || _rc=$?
+    cron_inventory_unlock
+    return "$_rc"
+}
+do_resume_one_locked() {   # <user>  -> 0 resumed, 1 nothing to resume or failed
     local user="$1" state; state=$(pause_state_path "$user")
     local ph_state; ph_state=$(pause_placeholder_path "$user")
     [ -e "$state" ] || { warn "$user: nothing paused (no saved state at $state)"; return 1; }
@@ -4464,6 +4474,21 @@ do_resume_one() {   # <user>  -> 0 resumed, 1 nothing to resume or failed
 # leave an earlier one resumed and the live crontab in a mixed state.
 # -> 0 at least one block resumed, 1 nothing to resume/error
 do_resume_blocks_one() {   # <user>
+    # Nothing paused in blocks = nothing to resume, and no lock to take (a host whose lock is not
+    # usable must not report "nothing resumed" for every account that was never paused).
+    # (No mktemp here: the pause suite counts mktemp calls. An unreadable crontab falls through to
+    # the locked path, which reports it.)
+    local _c _rc=0
+    if cron_is_self "$1"; then _c=$(crontab -l 2>/dev/null) || _rc=$?
+    else _c=$(crontab -u "$1" -l 2>/dev/null) || _rc=$?; fi
+    if [ "$_rc" -eq 0 ] && ! grep -q "^${PAUSE_BLOCK_MARKER}" <<< "$_c"; then return 1; fi
+    cron_inventory_lock || { warn "$1: $CRON_ERR -- nothing resumed, the paused blocks are kept"; return 1; }
+    local _rc=0
+    do_resume_blocks_one_locked "$@" || _rc=$?
+    cron_inventory_unlock
+    return "$_rc"
+}
+do_resume_blocks_one_locked() {   # <user>
     local user="$1"
     cron_lock_acquire "$user" || { warn "$user: $CRON_ERR"; return 1; }
     local cur; cur=$(mktemp) || { warn "$user: mktemp failed"; cron_lock_release "$user"; return 1; }
@@ -5444,7 +5469,7 @@ do_uninstall() {
     files+=("${ALERT_CONF:-/etc/zfs-alert.conf}" "${LOGROTATE_CONF:-/etc/logrotate.d/zfs-snapshot-all}" "$gate" "$helper")
     # pairing: deploy.sh's outdir for peer packages (they carry keys); zfs-snap:
     # lib-zfs-snap.sh's link-tuning cache (both found left behind, lab 2026-11-05).
-    dirs=("$qallow" "$etc_dir" "$scripts/pairing" "${UNINSTALL_LINKTUNE_DIR:-/var/lib/zfs-snap}" "${ALERT_SHARED_DIR:-/var/lib/zfs-snapshot-all}" "${UPDATE_STATE_DIR:-/root/.zfs-snapshot-all-update-state}" "${PAUSE_STATE_DIR:-/root/.zfs-snapshot-all-pause-state}")
+    dirs=("$qallow" "$etc_dir" "$scripts/pairing" "${UNINSTALL_LINKTUNE_DIR:-/var/lib/zfs-snap}" "${ALERT_SHARED_DIR:-/var/lib/zfs-snapshot-all}" "${CRON_INVENTORY_DIR:-/var/lib/zfs-snapshot-all-inventory}" "${UPDATE_STATE_DIR:-/root/.zfs-snapshot-all-update-state}" "${PAUSE_STATE_DIR:-/root/.zfs-snapshot-all-pause-state}")
 
     log "PLAN (--uninstall) on $(hostname):"
     log "  cron: the $CRON_HOST_BLOCK and zfs-backup-managed blocks of root$(for acct in $accounts; do printf ', %s' "$acct"; done)"
@@ -5981,11 +6006,20 @@ ALERT_GROUP="zfsalert"
 #
 # Nothing is created on spec here; locks appear when something takes one. This
 # only repairs what already exists, and is cheap enough to run every time.
+#
+# EXCEPT the cross-account inventory lock (REV-20261206-B02 F2b, round 4): it is
+# root's own 0644 file by design (lib-cron.sh cron_inv_lock_valid), every account
+# opens it read-only, and lib-cron.sh never replaces a valid one because another
+# process may hold it. Making it 0664 here made it invalid, and the provisioning
+# that followed replaced the inode an installer could be holding. It is left as
+# it is; lib-cron.sh's provisioning is the only thing that repairs it. The name
+# is cron_inventory_lock_path's (lib-cron.sh), literal so the function stands alone.
 cron_lock_files_repair() {   # <lock dir> <group>
     local dir="$1" grp="$2" lk
     [ -d "$dir" ] || return 0
     for lk in "$dir"/*.lock; do
         [ -f "$lk" ] || continue
+        [ "${lk##*/}" != cron-inventory.lock ] || continue
         chgrp "$grp" "$lk" 2>/dev/null
         chmod 0664 "$lk" 2>/dev/null
     done
@@ -6001,9 +6035,17 @@ cron_lock_files_repair() {   # <lock dir> <group>
 # in 2,3,6,7. REV-20260806-050 caught this exact confusion (owner digit vs
 # group digit) once already.
 cron_lock_files_audit() {   # <lock dir> <expected group>  -> 0 all usable, 1 not
-    local dir="$1" grp="$2" lk m g og bad_grp="" bad_mode=""
+    local dir="$1" grp="$2" lk m g og bad_grp="" bad_mode="" bad_inv=""
     [ -d "$dir" ] || return 0
     for lk in "$dir"/*.lock; do
+        [ -f "$lk" ] || [ -L "$lk" ] || continue
+        # The inventory lock has its own rule (root's own, one link, readable by all, writable
+        # by nobody else) -- the group-write this audit wants elsewhere is what makes it invalid.
+        if [ "${lk##*/}" = cron-inventory.lock ]; then
+            cron_inv_lock_valid "$lk" \
+                || bad_inv=" $(basename "$lk")($(stat -c '%a %U:%G links=%h' "$lk" 2>/dev/null))"
+            continue
+        fi
         [ -f "$lk" ] || continue
         # BOTH properties, because either one alone is worthless: a 0664 file
         # owned by group root is group-writable to a group the delegated
@@ -6020,7 +6062,8 @@ cron_lock_files_audit() {   # <lock dir> <expected group>  -> 0 all usable, 1 no
             *) bad_mode="$bad_mode $(basename "$lk")($m)" ;;
         esac
     done
-    [ -n "$bad_grp$bad_mode" ] || return 0
+    [ -n "$bad_grp$bad_mode$bad_inv" ] || return 0
+    [ -n "$bad_inv" ] && warn "  the cross-account inventory lock is NOT root's own 0644 single-link file:$bad_inv -- every delegated install refuses until root replaces it."
     # Named separately: "wrong group" and "not group-writable" have different
     # causes and the operator reads this to decide whether something else is
     # also misconfigured.
@@ -6048,6 +6091,14 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     else
         warn "  $CRON_LOCK_DIR missing -- lib-cron.sh would refuse every crontab write until this is created"
     fi
+    # REV-20261206-B03: the inventory directory and its lock, by lib-cron's own rules.
+    if [ -d "$CRON_INVENTORY_DIR" ]; then
+        log "  $CRON_INVENTORY_DIR present ($(stat -c '%a %U:%G' "$CRON_INVENTORY_DIR"))"
+        cron_inv_dir_safe || warn "  $CRON_ERR"
+        cron_lock_files_audit "$CRON_INVENTORY_DIR" "$ALERT_GROUP"
+    else
+        warn "  $CRON_INVENTORY_DIR missing -- a delegated account's install of a new job refuses until deploy.sh creates it"
+    fi
 else
     getent group "$ALERT_GROUP" >/dev/null || { groupadd --system "$ALERT_GROUP" && log "created group $ALERT_GROUP"; }
     mkdir -p "$ALERT_SHARED_DIR/notify-state"
@@ -6072,9 +6123,30 @@ else
     # write that user's crontab, not one namespace per caller.
     mkdir -p "$CRON_LOCK_DIR"
     chgrp "$ALERT_GROUP" "$CRON_LOCK_DIR"
+    # 2775, NOT sticky (REV-20261206-B03): with the sticky bit and fs.protected_regular=2
+    # (Debian 13) root may not open a lock file an account created first -- measured on the lab,
+    # 2026-12-06. The sticky bit was there for the inventory, which has its own directory now.
     chmod 2775 "$CRON_LOCK_DIR"
     log "shared cron lock dir $CRON_LOCK_DIR (2775 root:$ALERT_GROUP)"
     cron_lock_files_repair "$CRON_LOCK_DIR" "$ALERT_GROUP"
+    # REV-20261206-B03: the cross-account job inventory -- root's lock, every account's job list,
+    # the index of accounts -- in its own root-owned 3775 directory directly under /var/lib
+    # (lib-cron.sh: CRON_INVENTORY_DIR). Not under $ALERT_SHARED_DIR: that one is 2775 without the
+    # sticky bit, so a group member could rename the inventory's directory away, and lib-cron
+    # refuses an inventory under it (lab, 2026-12-06: every delegated install of a new job refused).
+    # 3775: a member may create its own list there but not delete or rename another's, nor the lock.
+    mkdir -p "$CRON_INVENTORY_DIR"
+    chown root "$CRON_INVENTORY_DIR"
+    chgrp "$ALERT_GROUP" "$CRON_INVENTORY_DIR"
+    chmod 3775 "$CRON_INVENTORY_DIR"
+    log "cron inventory dir $CRON_INVENTORY_DIR (3775 root:$ALERT_GROUP)"
+    # REV-20261206-B02 F2: a delegated account cannot read root's crontab, so its install
+    # compares against the job names root published there -- and refuses without them.
+    # Publish them on every deploy (an empty list when root has no crontab).
+    # As root that is every account's list and the index of accounts (round 3): the migration of
+    # accounts that installed before the lists existed, and the root-owned inventory lock.
+    CRON_INVENTORY_DIR="$CRON_INVENTORY_DIR" bash ./gen-cron.sh --publish-inventory \
+        || warn "could not publish the cron job lists to $CRON_INVENTORY_DIR -- an install by a delegated account will refuse until 'gen-cron.sh --publish-inventory' runs as root"
 fi
 
 # ------------------------------------------------------------------------------

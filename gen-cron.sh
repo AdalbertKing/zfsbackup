@@ -462,6 +462,14 @@ DIGEST_SCHEDULE="${DIGEST_SCHEDULE:-${_st_dig:-0 7 * * *}}"
 if [ -z "${CRON_LOG:-}" ] && [ "$(id -u)" -ne 0 ] && [ -n "${HOME:-}" ]; then
     CRON_LOG="$HOME/cron.log"
 fi
+# The same for the alert scripts (lab 2026-12-06): a manual --install as the delegated
+# account wrote --notify=/root/scripts/notify-fail.sh into its own crontab. These are the
+# values zfs-backup.sh passes for that account (its home's scripts, no digest of its own).
+if [ "$(id -u)" -ne 0 ] && [ -n "${HOME:-}" ]; then
+    [ -n "$NOTIFY_SCRIPT_ENV" ] || NOTIFY_SCRIPT="$HOME/notify-fail.sh"
+    [ -n "$WARN_SCRIPT_ENV" ]   || WARN_SCRIPT="$HOME/notify-warn.sh"
+    [ -n "$DIGEST_SCRIPT_ENV" ] || DIGEST_SCRIPT=none
+fi
 CRON_LOG="${CRON_LOG:-/root/scripts/cron.log}"
 # The install lock lives in the project's SHARED lock directory, not /var/run.
 #
@@ -5052,7 +5060,7 @@ install_crontab() {
     # process that does not exist.
     local lockdir; lockdir="$(dirname "$LOCKFILE")"
     [ -d "$lockdir" ] && [ -w "$lockdir" ] \
-        || die "the lock directory $lockdir is missing or not writable by $(id -un 2>/dev/null || echo '?') -- refusing to install rather than locking somewhere another writer would not look. Run deploy.sh to (re)create it (2775 root:zfsalert)."
+        || die "the lock directory $lockdir is missing or not writable by $(id -un 2>/dev/null || echo '?') -- refusing to install rather than locking somewhere another writer would not look. Run deploy.sh to (re)create it (3775 root:zfsalert)."
     # A predictable path in a directory writable by more than one identity is
     # where a symlink can be pre-planted to redirect the open below.
     [ -L "$LOCKFILE" ] && die "$LOCKFILE is a symlink -- refusing to lock through it"
@@ -5136,17 +5144,55 @@ install_crontab() {
     local body
     body=$(mktemp) || die "mktemp failed"
     generate_block_body > "$body" || { rm -f "$body"; die "could not render the block"; }
+    cron_inventory_lock || { rm -f "$body"; die "$CRON_ERR"; }
+    cron_cross_account_duplicates "$me" "$body" || { rm -f "$body"; exit 1; }
+    cron_prepublish_inventory "$me" "$body" \
+        || { rm -f "$body"; die "could not publish this crontab's job names to $(cron_inventory_path "$me") before installing -- another account could not see them, so nothing was installed"; }
     local rc=0
     cron_block_install "$me" zfs-backup-managed "$body" "$MARKER_TAIL" || rc=$?
     rm -f "$body"
     if [ "$rc" -ne 0 ]; then
+        cron_publish_inventory "$me" || :
         die "$CRON_ERR"
     fi
+    cron_publish_inventory "$me" \
+        || die "the crontab was installed, but its job names could not be published to $(cron_inventory_path "$me"); the list there still names every job installed (and the replaced ones), so other accounts refuse rather than duplicate. Run 'gen-cron.sh --publish-inventory' as $me once the directory is writable."
     if [ "${CRON_CHANGED:-1}" -eq 0 ]; then
         echo "gen-cron.sh: no changes -- crontab already up to date" >&2
         return 0
     fi
     echo "gen-cron.sh: crontab updated from $CONFIG" >&2
+}
+# The same job installed from two accounts (lab 2026-12-06, 1.0.44): root's --install of a copy
+# of the delegated account's config, the hourly minute changed, went in next to that account's
+# block -- one relation, one tier, one kind, run twice an hour by two identities, rc 0. A job's
+# identity is the name zfs-job.sh is given ("<host> <tier> <kind> (<label>)", the tier as the config labels it): the
+# minute is not part of it, which is the point. Every OTHER account's crontab that can be read
+# is compared; a name in both refuses the install before anything is written. Unreadable is
+# not a match: an account cannot read root's crontab, so this guard is root's, the identity
+# that can see the others (owner's order: compare identity, not line text).
+# Round 3 of B02 F2 (design 2d75c732): the names, the lock, the lists and the check live in
+# lib-cron.sh, where cron_write enforces them for EVERY writer (resume, restore, install); what
+# is left here is gen-cron's use of them, with its own messages.
+cron_publish_inventory() {   # <me> -- root: every account's list and the index (the migration); an account: its own
+    if cron_inv_acting_root; then cron_publish_all; else cron_publish_account "$1"; fi
+}
+# Before the write: my list becomes what I hold now PLUS what I am about to install, so a crash
+# or a failed publication after the write leaves a list that names too much, never too little.
+cron_prepublish_inventory() {   # <me> <rendered block> -> 1 when not written (then nothing is installed)
+    local n rc=0
+    n=$(mktemp) || return 1
+    { cron_reserved_names "$2" > "$n" && cron_publish_account "$1" "$n"; } || rc=1
+    rm -f "$n"
+    return "$rc"
+}
+cron_cross_account_duplicates() {   # <me> <rendered block> -> 1 (and the reason on stderr) on a duplicate or no proof
+    local n rc=0
+    n=$(mktemp) || return 1
+    cron_job_names "$2" > "$n" || { rm -f "$n"; return 1; }
+    cron_inventory_conflicts "$1" "$n" || { echo "gen-cron.sh: error: $CONFIG: $CRON_ERR" >&2; rc=1; }
+    rm -f "$n"
+    return "$rc"
 }
 ###############################################################################
 #END 5
@@ -5443,6 +5489,13 @@ while [ $# -gt 0 ]; do
             CONFIG="$2"; shift 2 ;;
         --install) INSTALL=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
+        # The job names of this account's crontab, into the shared lock directory, and exit:
+        # what a delegated account's install compares against (cron_cross_account_duplicates).
+        --publish-inventory)
+            cron_inventory_lock || { echo "gen-cron.sh: error: $CRON_ERR" >&2; exit 1; }
+            cron_publish_inventory "$(id -un)" \
+                || { echo "gen-cron.sh: error: could not publish to $(cron_inventory_path "$(id -un)")" >&2; exit 1; }
+            exit 0 ;;
         --migrate-recursion) MIGRATE=1; shift ;;
         --reconcile) RECONCILE=1; shift ;;
         # The full replica commands even when a line is over cron's limit --
@@ -5846,9 +5899,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
     # missing tool and a contended lock are different problems.
     command -v flock >/dev/null || die "flock command not found"
     _me=$(id -un)
+    cron_inventory_lock || die "$CRON_ERR"
     if ! cron_block_remove "$_me" zfs-backup-managed; then
         die "$CRON_ERR"
     fi
+    cron_publish_inventory "$_me" \
+        || die "the managed block was removed, but $(cron_inventory_path "$_me") could not be rewritten -- it still names the removed jobs (other accounts refuse them). Run 'gen-cron.sh --publish-inventory' as $_me once the directory is writable."
     if [ "${CRON_CHANGED:-1}" -eq 0 ]; then
         echo "gen-cron.sh: no managed block in ${_me}'s crontab -- nothing to remove" >&2
         exit 0

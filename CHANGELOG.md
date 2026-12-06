@@ -6,6 +6,54 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.45] — 2026-12-06
+
+### Lab walk of 1.0.44 (2026-12-06): restore, import, cron identity
+
+- **Restore of a source with a snapshot taken in the same second as the recovery point.** The
+  check for "is the source ahead of the point" compared creation seconds, so such a snapshot
+  (with nothing written after it) was not seen: `--check` showed no loss, no rollback ran, and
+  the run ended NOT recovered. It now compares `createtxg`, the order `zfs rollback` uses:
+  `--check` names the snapshot and its bookmark as destroyed, and the run restores.
+- **`import-relation` that stops half-way keeps the file's own settings.** When the import
+  stopped after creating the relationship (for example refused by the guard against a second
+  collector pruning the same source) and the operator re-ran `activate NAME --yes` as told,
+  the relationship was built with the template's tiers and the source retention from the file
+  was lost. The file's relation block now waits in `clients/NAME.import-pending.json`, and the
+  activation that completes applies it -- only when it is proved to be that relationship's
+  import (the record is no older than the import, and the same `FAMILY_BORN_AT` when the file
+  has one; a relationship created any other way removes such a file). Otherwise `activate`
+  refuses before changing anything and keeps the file, saying how to remove it. `remove-client`
+  removes it.
+- **`gen-cron.sh --install` refuses a job that another account already runs.** A job is the
+  same when host, tier, kind and label are the same; the minute does not matter.
+  Before, a copy of the delegated account's config installed into root's crontab ran every job
+  twice. Root reads the other crontabs itself; a delegated account compares against the job
+  lists every install publishes in `/var/lib/zfs-snapshot-all-inventory` (`jobs.<account>.names`;
+  a root-owned directory of its own, made by `deploy.sh`), and without
+  root's list it refuses (`gen-cron.sh --publish-inventory` as root writes it; `deploy.sh` does
+  that on every deploy, `zfs-backup.sh` before every install it runs for an account). A list
+  counts only when it is that account's own file (owner, mode, one link); a list replaced by
+  another account refuses. The check, the write and the publication run under one lock shared
+  by all accounts (`cron-inventory.lock`, created only by root, checked after locking), and a
+  list that cannot be published refuses the install. A paused job keeps its name, so another
+  account cannot take it while it is paused; `deploy.sh --resume` and the restore of an old
+  crontab after a failed install refuse a job another account runs, and keep the pause or the
+  saved copy. Root publishes every account's list (on every `deploy.sh` that installs), so accounts
+  installed by an older version are counted; an account whose list cannot be refreshed loses its
+  old one, so installs refuse instead of trusting it. `deploy.sh` leaves root's lock as it is (its
+  usual lock repair skips it). The lock directory `/var/lib/zfs-snapshot-all/locks` stays 2775:
+  with the sticky bit, root could not open a lock file an account had created on Debian 13
+  (`fs.protected_regular=2`). Nothing is written when refused. Editing a
+  crontab by hand bypasses all of this.
+- **`gen-cron.sh --install` run by hand as the delegated account** writes that account's alert
+  scripts (`~/notify-fail.sh`, `~/notify-warn.sh`, no digest), as `zfs-backup.sh` does; it wrote
+  `/root/scripts/notify-fail.sh`.
+- `restore`: the explanation of a missing restore grant is printed once per machine and mode in a
+  run, not once per dataset; `restore --from-copy` names the positions as you gave them when a source repeats.
+- `run-replicas`: when another run wrote to the same log meanwhile, the excerpt says the lines are
+  interleaved instead of calling them all "this run".
+
 ## [1.0.44] — 2026-12-06
 
 ### Report noise (owner #103, #104, 2026-12-04)
