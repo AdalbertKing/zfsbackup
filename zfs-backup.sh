@@ -9872,7 +9872,11 @@ JSRC
             printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s"}' \
                 "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid"
         else
-            printf '%-14s %-28s -> %-24s %-14s %-11s %s\n' "$name" "$src" "$dst" "$sched" "$hist" "$present"
+            # #152 (pve1 2026-12-07): a replica with vacuum keeps its own retention, not "all"
+            # of the collector's history; the column says so and the families follow below.
+            local _hcol="$hist"; [ -n "$vc" ] && _hcol=vacuum
+            printf '%-14s %-28s -> %-24s %-14s %-11s %s\n' "$name" "$src" "$dst" "$sched" "$_hcol" "$present"
+            [ -n "$vc" ] && printf '%-14s   vacuum: %s\n' "" "$vc"
             [ -n "$last" ] && printf '%-14s   last seen: %s\n' "" "$last"
             [ "$wwhy" = guid ] && printf '%-14s   wrong disk: pool %s has ID %s, not one of this replica'"'"'s disks (%s)\n' "" "$pool" "$wguid" "$mg"
         fi
@@ -10189,6 +10193,30 @@ scrub_media_run() {
             return 2 ;;
     esac
     return "$s_rc"
+}
+
+# #157 (lab 2026-12-06): a PASSIVE replica (no snapshots of its own -- vacuum or history)
+# lives on the snapshots of the relationship that makes them. The plan to delete lab-v1
+# did not say that vac1 reads from it and gets nothing new afterwards.
+replica_feed_warning() {   # <datasets of the relationship on this host, space-separated>
+    local cfg rs src p d
+    cfg="$(default_cron_config 2>/dev/null)"
+    [ -r "$cfg" ] && [ -n "${1// /}" ] || return 0
+    awk '/^\[replica:/{ if (n!="" && pas) print n "\t" src
+                       n=$0; sub(/^\[replica:/,"",n); sub(/\]$/,"",n); src=""; pas=0; next}
+         /^\[/{ if (n!="" && pas) print n "\t" src; n=""; next }
+         n!="" && /^[ \t]*source[ \t]*=/ { s=$0; sub(/^[^=]*=[ \t]*/,"",s); src=s }
+         n!="" && /^[ \t]*passive[ \t]*=[ \t]*(yes|1|true)/ { pas=1 }
+         END { if (n!="" && pas) print n "\t" src }' "$cfg" | while IFS=$'\t' read -r rs src; do
+        for p in ${src//,/ }; do
+            for d in $1; do
+                local _w="$p"
+                case "$p" in "$d"|"$d"/*) ;; *) case "$d" in "$p"/*) _w="$d" ;; *) continue ;; esac ;; esac
+                echo "  !  replica '$rs' takes the snapshots of $_w from this relationship -- after the delete it gets nothing new from it, unless another relationship makes them"
+                continue 3
+            done
+        done
+    done
 }
 
 # A replica that takes snapshots of its own and reads one of these copies starts
@@ -17653,6 +17681,13 @@ cmd_delete_relation() {
         fi
     fi
     replica_restart_warning "$copies"
+    # #157: the datasets this relationship snapshots here -- a local one's sources, every one's copies.
+    local _fsrc=""
+    if [ "${RUX_MODE:-}" = local ]; then
+        _fsrc=$( local_relation_argv "$name" >/dev/null 2>&1 && for _a in ${LRA[@]+"${LRA[@]}"}; do
+                     case "$_a" in --source=*) printf '%s' "${_a#--source=}" | tr ',' ' ' ;; esac; done )
+    fi
+    replica_feed_warning "$copies $_fsrc"
     # U154 (customer site 2026-11-04): deleting a relationship took its cron lines away while its
     # first full copy (558G) kept running, unmentioned. A run of THIS relationship in flight
     # (an engine carrying -L <name>, the same probe pause-client uses) stops the delete: it
@@ -19283,9 +19318,9 @@ jobstats_cache_write() {   # <file> <content> -- best effort; a failure only lea
 # read (hidepid): an unseen process is not a dead one. JOB_PROC_ROOT is the test override.
 job_live_args() {
     local pr="${JOB_PROC_ROOT:-/proc}" f
-    [ -n "$(tr -d '\0' < "$pr/1/cmdline" 2>/dev/null)" ] || return 1
+    [ -n "$(tr -d '\0' 2>/dev/null < "$pr/1/cmdline")" ] || return 1
     for f in "$pr"/[0-9]*/cmdline; do
-        tr '\0' '\n' < "$f" 2>/dev/null | awk 'seen { print; next } /(^|\/)zfs-job\.sh$/ { seen = 1 }'
+        tr '\0' '\n' 2>/dev/null < "$f" | awk 'seen { print; next } /(^|\/)zfs-job\.sh$/ { seen = 1 }'
     done
     return 0
 }
@@ -19373,8 +19408,10 @@ cmd_job_stats() {
         fi
     }
     if [ -n "$logs" ]; then
+        local _rr_live="" _rr_ok=1
+        _rr_live=$(job_live_args) || _rr_ok=0
         # --- twin: run-rows (the SAME text lives in hostscripts/alert-digest.sh; a test pins equality) ---
-        run_rows=$(zcat -f $logs 2>/dev/null | awk -v dstart="$dstart" '
+        run_rows=$(zcat -f $logs 2>/dev/null | RR_LIVE="$_rr_live" RR_LIVE_OK="$_rr_ok" awk -v dstart="$dstart" '
     # Seconds since a fixed day, offset taken off (mawk has no mktime). Seconds of the day,
     # with a wrap at midnight, read a 4d11h53m replica as 11h53m (owner note #65).
     function secs(t,   y, m, z) {
@@ -19393,7 +19430,14 @@ cmd_job_stats() {
         # start of a line while the first holds the lock ends at once with rc 75, so
         # an END belongs to the NEWEST open start. One slot let the skip take the real
         # start of the real run and left that run with no duration. rc 75 is a skip, not a failure.
-        if ($3 == "BEGIN") { bt[lbl, ++sp[lbl]] = secs($1); next }
+        if ($3 == "BEGIN") {
+            bt[lbl, ++sp[lbl]] = secs($1)
+            # #161: every start is counted, and the newest one kept, so a run that
+            # wrote no END (killed, a reboot) is seen at the end below.
+            nb[lbl]++; tb = day " " substr($1,12,8)
+            if (tb > lastb[lbl]) { lastb[lbl] = tb; lastbw[lbl] = day " " substr($1,12,5) }
+            next
+        }
         rc = ($NF ~ /^rc=/) ? substr($NF,4) + 0 : 0
         n[lbl]++
         # rc 8 = done without guest freeze: a WARNING with its own count, not a failure
@@ -19422,7 +19466,27 @@ cmd_job_stats() {
         t = day " " substr($1,12,5); ts = day " " substr($1,12,8)
         if (!(lbl in lastkey) || ts > lastkey[lbl]) { lastkey[lbl] = ts; lastwhen[lbl] = t; lastrc[lbl] = rc; lastdur[lbl] = (d == "" ? -1 : d) }
     }
-    END { for (k in n) printf "%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\n", k, n[k], f[k]+0, (c[k] ? tot[k]/c[k] : -1), mx[k]+0, lastwhen[k], lastrc[k], tot[k]+0, lastdur[k]+0, w[k]+0 }
+    # #161 (lab 2026-12-06: kill -9 of a replica run, the report said "4 runs, 0 errors" for
+    # five starts and the GUI "OK"): a start with no END is a run that did not finish.
+    # Counted, not stacked -- the logs come live-file-first, so the order of lines is not
+    # the order of runs. Starts minus ENDs, less the one a live zfs-job.sh of the line
+    # still runs, are interrupted runs: runs and failures. The newest start with no END
+    # after it and no live process is the last run, rc -2. Unread process list (rr_ok
+    # not 1): nothing is judged, as before.
+    END {
+        if (ENVIRON["RR_LIVE_OK"] == "1") {
+            nl = split(ENVIRON["RR_LIVE"], la, "\n")
+            for (i = 1; i <= nl; i++) { x = la[i]; if (sub(/^[^ ]+ /, "", x)) live[x] = 1 }
+            for (k in nb) {
+                # (k in n), not n[k]: reading n[k] makes the element, and a live run with
+                # no END would print as a row of 0 runs (lab-pve9 suite, 2026-12-07).
+                dead = nb[k] - ((k in n) ? n[k] : 0) - ((k in live) ? 1 : 0)
+                if (dead > 0) { n[k] += dead; f[k] += dead }
+                if (!(k in live) && lastb[k] > lastkey[k]) { lastkey[k] = lastb[k]; lastwhen[k] = lastbw[k]; lastrc[k] = -2; lastdur[k] = -1 }
+            }
+        }
+        for (k in n) printf "%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\n", k, n[k], f[k]+0, (c[k] ? tot[k]/c[k] : -1), mx[k]+0, lastwhen[k], lastrc[k], tot[k]+0, lastdur[k]+0, w[k]+0
+    }
         ' | sort)
         # --- twin end: run-rows ---
         # --- twin: ds-rows (the SAME text lives in hostscripts/alert-digest.sh; a test pins equality) ---
@@ -21977,6 +22041,22 @@ EXC
     done <<EXF
 $(export_relation_numbered EXCLUDE_FAMILY)
 EXF
+    # #155 (lab 2026-12-06): a LOCAL relation keeps its exclusions only in its config
+    # sections -- local-backup writes `exclude_child_<n>` / `exclude_family` there and nothing
+    # into the record -- so an export that read the record alone lost them, and the import
+    # rebuilt the relation without its -X/-E. They are read the way every change of a local
+    # relation reads them (local_relation_argv, as edit-relation does), in a subshell: it
+    # dies on a record with no sources, and then the export goes on without them.
+    if [ "${RUX_MODE:-}" = local ]; then
+        local _have=" ${argv[*]-} "
+        while IFS= read -r x; do
+            case "$x" in --exclude-child=*|--exclude-family=*) ;; *) continue ;; esac
+            case "$_have" in *" $x "*) continue ;; esac
+            argv+=("$x")
+        done <<LRX
+$( local_relation_argv "$name" >/dev/null 2>&1 && printf '%s\n' ${LRA[@]+"${LRA[@]}"} )
+LRX
+    fi
 
     # A LOCAL relationship (RUX_MODE=local: a copy on this host, or snapshots with
     # no copy at all) is created by local-backup, not add-client -- there is no
@@ -25366,14 +25446,17 @@ rux_record_family_answer() {   # <cpath> <name> <state> <own 0|1> <stamp 0|1>
     [ "$own" -eq 1 ] || [ "$stamp" -eq 1 ] || return 0
     [ "$own" -eq 1 ] && [ "$stamp" -eq 1 ] \
         && die "rux: --own-snapshots and --stamp-family are opposite answers -- pick one. Nothing was changed."
+    rec_own="$(record_get "$cpath" OWN_SNAPSHOTS)"; rec_stamp="$(record_get "$cpath" FAMILY_STAMP)"
+    # #184 (lab 2026-12-07): the same answer passes BEFORE the state is looked at. The wizard's
+    # Retry re-runs the creating command after a later step (set-tiers) failed on an ACTIVE
+    # relation; the active check came first and refused the retry the comment above promises.
+    if { [ "$own" -eq 1 ] && [ -n "$rec_own" ]; } || { [ "$stamp" -eq 1 ] && [ -n "$rec_stamp" ]; }; then
+        log "rux: '$name' -- the same answer is already recorded"
+        return 0
+    fi
     [ "$state" = active ] \
         && die "rux: '$name' is active already -- who makes the source's snapshots is decided at creation. Nothing was changed."
-    rec_own="$(record_get "$cpath" OWN_SNAPSHOTS)"; rec_stamp="$(record_get "$cpath" FAMILY_STAMP)"
     if [ -n "$rec_own$rec_stamp" ]; then
-        if { [ "$own" -eq 1 ] && [ -n "$rec_own" ]; } || { [ "$stamp" -eq 1 ] && [ -n "$rec_stamp" ]; }; then
-            log "rux: '$name' -- the same answer is already recorded"
-            return 0
-        fi
         die "rux: '$name' already holds the OTHER answer to who makes the source's snapshots ($([ -n "$rec_own" ] && echo '--own-snapshots' || echo '--stamp-family')). Nothing was changed."
     fi
     if [ "$own" -eq 1 ]; then write_client_field OWN_SNAPSHOTS 1 >> "$cpath"

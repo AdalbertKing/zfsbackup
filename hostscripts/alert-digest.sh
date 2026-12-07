@@ -379,10 +379,32 @@ fi
 # A job qualifies when one of its records is older than the window start, i.e. every
 # run of the window was measured; until then (a week after the update, a new job) the
 # old measurement stays.
+#
+# #162 (lab 2026-12-07): OR ONE WHOSE FIRST RUN OF THE WINDOW WAS RECORDED. A host set up
+# inside the window (a new install, logs from yesterday) has no record older than the
+# window at all, so every job kept the old measurement -- and a replica whose medium is
+# exported cannot be measured that way: "?" where the copy had moved 1.2G. A record
+# written no later than the job's first END in the window proves its first run, and so
+# every later one, was recorded. FIRST_END: key<TAB>UTC time of that END line.
 JOB_BYTES=""
+FIRST_END=""
+if [ -n "$STATS_LOGS" ] && [ -n "$CRON_LOGS" ]; then
+    while IFS=$'\t' read -r _fk _ft; do
+        [ -n "$_fk" ] || continue
+        _fu=$(date -u -d "$_ft" +%FT%TZ 2>/dev/null) || continue
+        FIRST_END="$FIRST_END$_fk	$_fu
+"
+    done <<< "$(zcat -f $CRON_LOGS 2>/dev/null | awk -v dstart="$_DSTART" '
+        $2 == "ZFS-JOB" && $3 == "END" && substr($1, 1, 10) >= dstart {
+            k = ""; for (i = 5; i <= NF; i++) { if (i == NF && $i ~ /^rc=/) break; k = k (k == "" ? "" : " ") $i }
+            if (k != "" && (!(k in t) || $1 < t[k])) t[k] = $1
+        }
+        END { for (k in t) printf "%s\t%s\n", k, t[k] }')"
+fi
 if [ -n "$STATS_LOGS" ]; then
     _SINCE_ISO=$(date -u -d "@$_SINCE_EP" +%FT%TZ 2>/dev/null)
-    JOB_BYTES=$(zcat -f $STATS_LOGS 2>/dev/null | grep -F '"job":' | awk -v since="$_SINCE_ISO" '
+    JOB_BYTES=$(zcat -f $STATS_LOGS 2>/dev/null | grep -F '"job":' | DG_FE="$FIRST_END" awk -v since="$_SINCE_ISO" '
+        BEGIN { n = split(ENVIRON["DG_FE"], l, "\n"); for (i = 1; i <= n; i++) if ((p = index(l[i], "\t")) > 0) fend[substr(l[i], 1, p - 1)] = substr(l[i], p + 1) }
         {
             t = ""; j = ""; b = 0
             if (match($0, /"time":"[^"]+"/))   t = substr($0, RSTART + 8, RLENGTH - 9)
@@ -396,14 +418,23 @@ if [ -n "$STATS_LOGS" ]; then
             for (i = 1; i <= n; i++) if (w[i] != "") { if (f++) j = j (j == "" ? "" : " ") w[i] }
             if (t < since) { early[j] = 1; next }
             s[j] += b
+            if (!(j in first) || t < first[j]) first[j] = t
         }
-        END { for (j in s) if (j in early) printf "%s\t%.0f\n", j, s[j] }')
+        END { for (j in s) if ((j in early) || ((j in fend) && first[j] <= fend[j])) printf "%s\t%.0f\n", j, s[j] }')
 fi
 
 RUN_ROWS=""
 if [ -n "$CRON_LOGS" ]; then
+    # #161: the live zfs-job.sh arguments, as job-stats reads them (job_live_args).
+    _RR_LIVE=""; _RR_OK=0
+    if [ -n "$(tr -d '\0' 2>/dev/null < "${JOB_PROC_ROOT:-/proc}/1/cmdline")" ]; then
+        _RR_OK=1
+        _RR_LIVE=$(for _pf in "${JOB_PROC_ROOT:-/proc}"/[0-9]*/cmdline; do
+            tr '\0' '\n' 2>/dev/null < "$_pf" | awk 'seen { print; next } /(^|\/)zfs-job\.sh$/ { seen = 1 }'
+        done)
+    fi
     # --- twin: run-rows (the SAME text lives in zfs-backup.sh cmd_job_stats; a test pins equality) ---
-    RUN_ROWS=$(zcat -f $CRON_LOGS 2>/dev/null | awk -v dstart="$_DSTART" '
+    RUN_ROWS=$(zcat -f $CRON_LOGS 2>/dev/null | RR_LIVE="$_RR_LIVE" RR_LIVE_OK="$_RR_OK" awk -v dstart="$_DSTART" '
     # Seconds since a fixed day, offset taken off (mawk has no mktime). Seconds of the day,
     # with a wrap at midnight, read a 4d11h53m replica as 11h53m (owner note #65).
     function secs(t,   y, m, z) {
@@ -422,7 +453,14 @@ if [ -n "$CRON_LOGS" ]; then
         # start of a line while the first holds the lock ends at once with rc 75, so
         # an END belongs to the NEWEST open start. One slot let the skip take the real
         # start of the real run and left that run with no duration. rc 75 is a skip, not a failure.
-        if ($3 == "BEGIN") { bt[lbl, ++sp[lbl]] = secs($1); next }
+        if ($3 == "BEGIN") {
+            bt[lbl, ++sp[lbl]] = secs($1)
+            # #161: every start is counted, and the newest one kept, so a run that
+            # wrote no END (killed, a reboot) is seen at the end below.
+            nb[lbl]++; tb = day " " substr($1,12,8)
+            if (tb > lastb[lbl]) { lastb[lbl] = tb; lastbw[lbl] = day " " substr($1,12,5) }
+            next
+        }
         rc = ($NF ~ /^rc=/) ? substr($NF,4) + 0 : 0
         n[lbl]++
         # rc 8 = done without guest freeze: a WARNING with its own count, not a failure
@@ -451,7 +489,27 @@ if [ -n "$CRON_LOGS" ]; then
         t = day " " substr($1,12,5); ts = day " " substr($1,12,8)
         if (!(lbl in lastkey) || ts > lastkey[lbl]) { lastkey[lbl] = ts; lastwhen[lbl] = t; lastrc[lbl] = rc; lastdur[lbl] = (d == "" ? -1 : d) }
     }
-    END { for (k in n) printf "%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\n", k, n[k], f[k]+0, (c[k] ? tot[k]/c[k] : -1), mx[k]+0, lastwhen[k], lastrc[k], tot[k]+0, lastdur[k]+0, w[k]+0 }
+    # #161 (lab 2026-12-06: kill -9 of a replica run, the report said "4 runs, 0 errors" for
+    # five starts and the GUI "OK"): a start with no END is a run that did not finish.
+    # Counted, not stacked -- the logs come live-file-first, so the order of lines is not
+    # the order of runs. Starts minus ENDs, less the one a live zfs-job.sh of the line
+    # still runs, are interrupted runs: runs and failures. The newest start with no END
+    # after it and no live process is the last run, rc -2. Unread process list (rr_ok
+    # not 1): nothing is judged, as before.
+    END {
+        if (ENVIRON["RR_LIVE_OK"] == "1") {
+            nl = split(ENVIRON["RR_LIVE"], la, "\n")
+            for (i = 1; i <= nl; i++) { x = la[i]; if (sub(/^[^ ]+ /, "", x)) live[x] = 1 }
+            for (k in nb) {
+                # (k in n), not n[k]: reading n[k] makes the element, and a live run with
+                # no END would print as a row of 0 runs (lab-pve9 suite, 2026-12-07).
+                dead = nb[k] - ((k in n) ? n[k] : 0) - ((k in live) ? 1 : 0)
+                if (dead > 0) { n[k] += dead; f[k] += dead }
+                if (!(k in live) && lastb[k] > lastkey[k]) { lastkey[k] = lastb[k]; lastwhen[k] = lastbw[k]; lastrc[k] = -2; lastdur[k] = -1 }
+            }
+        }
+        for (k in n) printf "%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\n", k, n[k], f[k]+0, (c[k] ? tot[k]/c[k] : -1), mx[k]+0, lastwhen[k], lastrc[k], tot[k]+0, lastdur[k]+0, w[k]+0
+    }
     ' | sort)
     # --- twin end: run-rows ---
 
@@ -565,6 +623,28 @@ fi
 # first word is dropped to match the log.
 LIVE_LABELS=""
 JOB_DATASETS=""
+# #154 (lab 2026-12-07): the cron schedule of each live job, "label<TAB>m h dom mon dow", so
+# the renderer can tell a job that had no run from a job whose period the logs do not cover yet.
+LIVE_SCHED=""
+# #162 (lab 2026-12-07): a replica's cron line is `zfs-backup.sh run-replicas --name=N --inner`
+# -- no dataset on it -- so the report knew neither its sources nor its medium and printed "-"
+# where the copy had moved 1.2G. Its sources and medium come from the inventory, read once.
+REP_PLACES=""
+_rzb="${ZFS_DIGEST_ZB:-}"
+[ -n "$_rzb" ] || _rzb=$(command -v zfs-backup 2>/dev/null)
+[ -n "$_rzb" ] || { [ -x /usr/local/bin/zfs-backup ] && _rzb=/usr/local/bin/zfs-backup; }
+if [ -n "$_rzb" ] && [ "$_rzb" != none ] && command -v python3 >/dev/null 2>&1; then
+    REP_PLACES=$(timeout --foreground 60 "$_rzb" list-replicas --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for r in d.get("replicas", []):
+    src = ",".join(s for s in (r.get("sources") or [r.get("source") or ""]) if s)
+    if r.get("name") and src and r.get("dst"):
+        print("%s\t%s\t%s" % (r["name"], src, r["dst"]))' 2>/dev/null)
+fi
 for _u in root $(ls /home 2>/dev/null); do
     _cr=$(crontab -u "$_u" -l 2>/dev/null)
     [ -n "$_cr" ] || continue
@@ -573,6 +653,10 @@ for _u in root $(ls /home 2>/dev/null); do
         [ -n "$_lab" ] || continue
         LIVE_LABELS="$LIVE_LABELS
 $_lab"
+        # The five time fields as written ("@daily" and the like kept as one word).
+        _sched=$(printf '%s' "$_line" | awk '$1 ~ /^@/ { print $1; exit } NF >= 6 { print $1, $2, $3, $4, $5; exit }')
+        [ -n "$_sched" ] && LIVE_SCHED="$LIVE_SCHED
+$_lab	$_sched"
         # WHAT the job touches. A dataset argument is a quoted token that holds
         # a '/' and does NOT begin with one -- which tells hdd/data/vm-101-disk-0
         # and acct@host:pool/ds apart from every filesystem path on the line
@@ -608,6 +692,13 @@ $_lab"
         case " $_line " in *" -t "*) _texact=1 ;; *) _texact=0 ;; esac
         _pfx=$(printf '%s' "$_line" | grep -oE '\-m +"[^"]+"' | head -1 | sed 's/.*"\(.*\)"/\1/')
         [ -n "$_pfx" ] || _pfx=$(printf '%s' "$_line" | grep -oE '\-m +[A-Za-z0-9_.:-]+' | head -1 | sed 's/^-m *//')
+        # #162: a replica copies <source> to <medium>/<source>, the same shape as a copy job
+        # with a target, every family it takes (no -m).
+        _rep=$(printf '%s' "$_line" | grep -oE 'run-replicas --name=[A-Za-z0-9._-]+' | head -1 | sed 's/.*=//')
+        if [ -n "$_rep" ]; then
+            _rpl=$(printf '%s\n' "$REP_PLACES" | awk -F'\t' -v n="$_rep" '$1 == n { print $2 "," $3; exit }')
+            if [ -n "$_rpl" ]; then _ds="$_rpl"; _dsn=2; _pfx=""; _texact=0; fi
+        fi
         _tgt=""
         [ "${_dsn:-0}" -ge 2 ] && _tgt=${_ds##*,}
         # WHERE THIS JOB ACTUALLY LANDS ITS DATA, computed once here so that the
@@ -631,7 +722,7 @@ $_lab	$_ds	$_tgt	$_pfx	$_texact	$_kid"
         # check-snap-age only looks; neither adds a byte, so neither gets a
         # volume -- crediting a prune with what grew under its scope reported
         # pve0's `bookmarks prune` as 525 GB, the whole pool's week.
-        case "$_line" in *snapsend.sh*|*snapget.sh*) SEND_LABELS="$SEND_LABELS
+        case "$_line" in *snapsend.sh*|*snapget.sh*|*"run-replicas --name="*) SEND_LABELS="$SEND_LABELS
 $_lab" ;; esac
     done <<< "$_cr"
 done
@@ -854,8 +945,20 @@ $_k"
         # generated cron line and every host's crontab differs at the next
         # regeneration.
         _full=$(printf '%s' "${_k#profile__*__}" | tr '+' ',')
-        _dsl=$(printf '%s\n' "$JOB_DATASETS" | awk -F'\t' -v k="$_k" '$1==k {print $2; exit}')
-        _tg=$(printf '%s\n' "$JOB_DATASETS" | awk -F'\t' -v k="$_k" '$1==k {print $3; exit}')
+        # #188 (a field host, 2026-12-07): TWO CRON LINES UNDER ONE LABEL ("pve0-data" for hdd/data and
+        # rpool/data) are one row -- the logs key runs by the label alone -- and the row named only
+        # the first line's dataset beside both lines' runs: "hdd/data 14/302" where each job had
+        # 7/151. Every line of the label gives its sources and its children; the target and the
+        # family stay the first line's. The same line read twice (one crontab per account) is
+        # one line. Fields joined by \037: an empty one survives `read`.
+        _jd=$(printf '%s\n' "$JOB_DATASETS" | awk -F'\t' -v k="$_k" '
+            $1 == k && !($0 in seen) { seen[$0] = 1; n++; if (n == 1) { tg = $3; pf = $4 }
+                      m = split($2, a, ","); last = ($3 != "") ? m - 1 : m
+                      for (i = 1; i <= last; i++) if (a[i] != "" && !(a[i] in s)) { s[a[i]] = 1; src = src (src == "" ? "" : ",") a[i] }
+                      if ($6 != "") kid = kid (kid == "" ? "" : ",") $6 }
+            END { if (n) printf "%s\037%s\037%s\037%s\037%d\n", src (tg == "" ? "" : (src == "" ? "" : ",") tg), tg, pf, kid, n }')
+        _dsl=""; _tg=""; _pf=""; _kids=""; _njl=0
+        [ -n "$_jd" ] && IFS=$'\037' read -r _dsl _tg _pf _kids _njl <<< "$_jd"
         # The sources are the datasets the job acts ON. When a target exists it
         # is the LAST entry and is where the data lands, so it is not one of
         # them -- counting it as a component would double every total against
@@ -890,10 +993,22 @@ $_k"
         # crontab, and moving it to a line of its own would double the table for
         # no gain.
         if [ "${_nsrc:-0}" -ge 2 ]; then _disp="${_full%% (*}"; else _disp="$_full"; fi
+        # #188: the row's runs are several cron lines' runs -- said, so 14 is not read as one job's.
+        # The note survives the cut below: the name is shortened, not the note.
+        _jln=""
+        if [ "${_njl:-0}" -ge 2 ]; then
+            case "$(( _njl % 10 )):$(( _njl % 100 ))" in
+                [234]:1[234]) _jln=" ($_njl linii crona)" ;;
+                [234]:*)      _jln=" ($_njl linie crona)" ;;
+                *)            _jln=" ($_njl linii crona)" ;;
+            esac
+        fi
         # Cut to the column the row actually has. This used to cut at 42 while
         # the field was 38 -- four characters of overhang, and the misalignment
         # the owner photographed.
-        [ ${#_disp} -gt 38 ] && _disp="${_disp:0:35}..."
+        _dmax=$(( 38 - ${#_jln} ))
+        [ ${#_disp} -gt $_dmax ] && _disp="${_disp:0:$(( _dmax - 3 ))}..."
+        _disp="$_disp$_jln"
         case "$nl$LIVE_LABELS$nl" in *"$nl$_k$nl"*) _live=1 ;; *) _live=0 ;; esac
         # ONE FACT PER COLUMN. The time column used to carry the outcome too --
         # "OK  2026-09-02 09:00" under a heading that says "czas" -- so the
@@ -904,6 +1019,10 @@ $_k"
             _st="$_lw  (juz nie w cronie)"
         elif [ "$_lrc" = "0" ]; then
             _st="$_lw"
+        elif [ "$_lrc" = "-2" ]; then
+            # #161: the newest start has no END and no live process -- killed, or a reboot.
+            _st="$_lw  (PRZERWANY)"
+            STATE_BAD="$STATE_BAD zadanie:$_full"
         elif [ "$_lrc" = "8" ]; then
             # U159 (pve11 2026-11-04): rc=8 is a run WITHOUT quiescing the guest -- the
             # snapshot exists, crash-consistent (snapsend/snapget "exit 8"). A warning,
@@ -913,7 +1032,6 @@ $_k"
             _st="$_lw  (PADL rc=$_lrc)"
             STATE_BAD="$STATE_BAD zadanie:$_full"
         fi
-        _pf=$(printf '%s\n' "$JOB_DATASETS" | awk -F'\t' -v k="$_k" '$1==k {print $4; exit}')
         # THE JOB OWNS ITS OWN CHILDREN, NOT THE WHOLE TARGET.
         #
         # job_volume used to sum over the target ROOT with only the family as a
@@ -928,7 +1046,6 @@ $_k"
         # the only scope it owns. Summing those is the same measurement the
         # indented rows already make per dataset, so the row and its components
         # now describe the same thing by construction.
-        _kids=$(printf '%s\n' "$JOB_DATASETS" | awk -F'\t' -v k="$_k" '$1==k {print $6; exit}')
         [ -n "$_kids" ] || _kids="$_dsl"
         _vb=$(job_volume "$_kids" "$_k" "$_tg" "$_pf")
         _u=$(unit_of "$_vb")
@@ -1052,7 +1169,14 @@ if [ -n "$LIVE_LABELS" ]; then
         [ -n "$_lk" ] || continue
         case "$nl$SEEN_LABELS$nl" in *"$nl$_lk$nl"*) continue ;; esac
         _disp=$(printf '%s' "${_lk#profile__*__}" | tr '+' ',')
-        [ -n "$DG_RD" ] && printf 'S\t%s\n' "$_lk" >> "$DG_RD/jobs.tsv"
+        if [ -n "$DG_RD" ]; then
+            # #154: its cron schedules (";"-joined when one label has several lines) and
+            # whether it copies, so the renderer can judge "no run" against the job's own period.
+            _ls=$(printf '%s\n' "$LIVE_SCHED" | awk -F'\t' -v k="$_lk" '$1 == k { s = s (s == "" ? "" : ";") $2 } END { print s }')
+            _lsd=0
+            case "$nl$SEND_LABELS$nl" in *"$nl$_lk$nl"*) _lsd=1 ;; esac
+            printf 'S\t%s\t%s\t%s\n' "$_lk" "$_ls" "$_lsd" >> "$DG_RD/jobs.tsv"
+        fi
         [ ${#_disp} -gt 38 ] && _disp="${_disp:0:35}..."
         STATE_BODY="$STATE_BODY$(printf '  %-38s %-17s' "$_disp" "brak przebiegu w oknie")
 "
@@ -1187,7 +1311,7 @@ jobs_body() {
     # not the news.
     if [ "$QUIET" = "1" ]; then
         printf '\nTen list jest dowodem, ze droga alertu na tym hoscie dziala.\n'
-        printf 'Jesli kolejny nie przyjdzie -- to jest alarm.\nKadencja: ZFS_DIGEST_QUIET=%s w /etc/zfs-alert.conf (tam tez ZFS_DIGEST_DAYS -- okno tabeli)\n' "$QUIET_WHEN"
+        printf 'Jesli kolejny nie przyjdzie -- to jest alarm.\nKadencja: ZFS_DIGEST_QUIET=%s -- %s\n' "$QUIET_WHEN" "${ZFS_DIGEST_QUIET_SRC:-wartosc domyslna}"
     fi
 }
 
@@ -1216,7 +1340,7 @@ relations_render() {
     # #6: what runs NOW -- the last start of a label that a live zfs-job.sh carries. A first copy
     # of days has no END yet, and its relation read "0 biegów, aktualne". label<TAB>start
     for _pf in "${JOB_PROC_ROOT:-/proc}"/[0-9]*/cmdline; do
-        tr '\0' '\n' < "$_pf" 2>/dev/null | awk 'seen { sub(/^[^ ]+ /, ""); print; exit } /(^|\/)zfs-job\.sh$/ { seen = 1 }'
+        tr '\0' '\n' 2>/dev/null < "$_pf" | awk 'seen { sub(/^[^ ]+ /, ""); print; exit } /(^|\/)zfs-job\.sh$/ { seen = 1 }'
     done | sort -u > "$DG_RD/live.labels"
     if [ -s "$DG_RD/live.labels" ] && [ -n "$CRON_LOGS" ]; then
         zcat -f $CRON_LOGS 2>/dev/null | awk -v lf="$DG_RD/live.labels" '
@@ -1227,7 +1351,7 @@ relations_render() {
     fi
     DG_IP="$(hostname -I 2>/dev/null | awk '{print $1}')" \
     DG_HOST="$HOST" DG_SITE="${ZFS_ALERT_SITE:-}" DG_LABEL="$(zfs_mail_host)" DG_SENDER="$(zfs_mail_sender)" DG_DAYS="$DIGEST_DAYS" DG_QUEUE="$PROCESSING" DG_QUIET="${QUIET:-0}" \
-    DG_QUIET_WHEN="$QUIET_WHEN" DG_TO="${ZFS_ALERT_EMAIL:-root}" DG_FROM="$(id -un 2>/dev/null || echo root)@$HOST" \
+    DG_QUIET_WHEN="$QUIET_WHEN" DG_QUIET_SRC="${ZFS_DIGEST_QUIET_SRC:-wartosc domyslna}" DG_TO="${ZFS_ALERT_EMAIL:-root}" DG_FROM="$(id -un 2>/dev/null || echo root)@$HOST" \
     DG_LOGS="${CRON_LOGS# }" DG_WINDOW="${RUN_WINDOW:-}" DG_LOG_FROM="${LOG_FROM:-}" DG_RD="$DG_RD" python3 - <<'PYEOF'
 import os, re, json, html, time, gzip, textwrap
 from email.message import EmailMessage
@@ -1248,6 +1372,56 @@ try:
 except ValueError:
     COVER_H = None
 COVER = DAYS if COVER_H is None else min(DAYS, COVER_H / 24.0)
+# #154 (lab 2026-12-07): a job's period from its cron schedule -- the longest gap between two
+# runs, in hours, rounded up to the coarsest field that is restricted. None when the schedule
+# is not one this reads (names, "@reboot"); the caller then falls back to the tier word.
+CRON_AT = {"@hourly": 1, "@daily": 24, "@midnight": 24, "@weekly": 168, "@monthly": 744,
+           "@yearly": 8784, "@annually": 8784}
+def cron_values(field, lo, hi):
+    vals = set()
+    for part in field.split(","):
+        rng, _, step = part.partition("/")
+        if step and not step.isdigit():
+            return None
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a, _, b = rng.partition("-")
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            a, b = int(a), int(b)
+        elif rng.isdigit():
+            a = b = int(rng)
+            if step:
+                b = hi
+        else:
+            return None
+        vals.update(range(a, b + 1, int(step) if step else 1))
+    return sorted(v for v in vals if lo <= v <= hi) or None
+def cron_gap(vals, cycle):
+    return max([b - a for a, b in zip(vals, vals[1:])] + [vals[0] + cycle - vals[-1]])
+def cron_period_h(spec):
+    spec = (spec or "").strip()
+    if spec.startswith("@"):
+        return CRON_AT.get(spec)
+    f = spec.split()
+    if len(f) != 5:
+        return None
+    mi, ho, dom, mon, dow = (cron_values(f[0], 0, 59), cron_values(f[1], 0, 23),
+                             cron_values(f[2], 1, 31), cron_values(f[3], 1, 12),
+                             cron_values(f[4], 0, 7))
+    if None in (mi, ho, dom, mon, dow):
+        return None
+    dow = sorted(set(0 if d == 7 else d for d in dow))    # 7 is Sunday too
+    if len(mon) < 12:
+        return cron_gap(mon, 12) * 744
+    if len(dow) < 7:
+        return cron_gap(dow, 7) * 24
+    if len(dom) < 31:
+        return cron_gap(dom, 31) * 24
+    if len(ho) < 24:
+        return cron_gap(ho, 24)
+    return cron_gap(mi, 60) / 60.0
 def span_said():
     # #106: the footer said "(7 dni)" over 17 hours of logs
     if COVER_H is None:
@@ -1331,6 +1505,10 @@ def kind_of(r):
     if str(r.get("passive") or "").lower() in ("1", "yes", "true"):
         k += ", pasywna"
     return k
+
+def rc_text(rc):
+    # #161: rc -2 = the run wrote no END and no process runs it any more (killed, a reboot)
+    return u"PRZERWANY" if rc == "-2" else u"rc=%s" % rc
 
 def when(s):
     m = re.search(r"(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)", s or "")
@@ -1425,10 +1603,17 @@ for ln in rd("jobs.tsv").splitlines():
         # have. Its freshness is the monitors' question, not this list's.
         # #105 (owner 2026-12-04): the same holds for a host whose logs begin inside the
         # window -- a weekly tier of a relation set up on Thursday has had no week yet.
-        if COVER < {"weekly": 7, "monthly": 31, "yearly": 366, "annual": 366}.get(base, 0):
+        # #154 (lab 2026-12-07): the same for every period, read from the job's cron schedule --
+        # a daily snapshot with 15 minutes of logs, an hourly prune with none, had no run to have.
+        # The tier word stays the fallback for a schedule this does not read.
+        per = [p for p in (cron_period_h(s) for s in (f[2] if len(f) > 2 else "").split(";")) if p]
+        period_h = min(per) if per else 24 * {"weekly": 7, "monthly": 31, "yearly": 366, "annual": 366}.get(base, 0)
+        if COVER * 24 < period_h:
             continue
         owner = relname or scope_rel.get(scope)
         x = rel(owner or scope or task)
+        if len(f) > 3 and f[3] == "1":
+            x["idle_send"] = True
         if f[1] in running:
             x["running"] = min(running[f[1]], x.get("running") or running[f[1]])
             continue
@@ -1443,9 +1628,16 @@ for x in rels.values():
         x["kind"] = "replika"
 # A relation with no copy has one side only: "(źródło)" on its prune says nothing there.
 for x in rels.values():
-    if not any(j["send"] and j["tg"] for j in x["jobs"]):
+    if not any(j["send"] and j["tg"] for j in x["jobs"]) and not x.get("idle_send"):
         for j in x["jobs"]:
             j["task"] = j["task"].replace(u" (źródło)", "")
+        # #154: the jobs with no run in the window carry the same word (local-data's prune)
+        idle = []
+        for t in x["idle"]:
+            t = t.replace(u" (źródło)", "")
+            if t not in idle:
+                idle.append(t)
+        x["idle"] = idle
 TASK_ORDER = ("migawka", "kopia", "czyszczenie", "monitor")
 def task_key(j):
     return (cls(j) != "err", [i for i, w in enumerate(TASK_ORDER) if j["task"].startswith(w)][:1] or [9], j["task"])
@@ -1657,7 +1849,7 @@ for x in rels.values():
         verb = u"zadanie kończy się" if len(bad) == 1 else (u"zadania kończą się" if plural(len(bad), 1, 2, 3) == 2 else u"zadań kończy się")
         lines = []
         for j in bad[:3]:
-            lines.extend(wrap("", u"%s, %s rc=%s: %s" % (j["task"], when(j["lw"]), j["rc"], obj(j)), 75, 2))
+            lines.extend(wrap("", u"%s, %s %s: %s" % (j["task"], when(j["lw"]), rc_text(j["rc"]), obj(j)), 75, 2))
         if len(bad) > 3:
             lines.append(u"... (jeszcze %d)" % (len(bad) - 3))
         causes = distinct_causes(bad)
@@ -1788,14 +1980,25 @@ K = sum(1 for x in order if x["rank"] >= 5)
 pool_bad = [p for p in pools if p[1] != "ONLINE" or int(re.sub(r"\D", "", p[2]) or 0) >= 80]
 day = time.strftime("%d.%m", NOW)
 tag = u"[ZFS][ALERT]" if alarms else u"[ZFS][REPORT]"
+# #164 (lab 2026-12-06): a replica is not a relation -- "OK, 2 relacje" for one relation and
+# one replica. Counted apart; with no replica the words are as before.
+NREP = sum(1 for x in order if x["kind"] == "replika")
+def count_words():
+    p = []
+    if N - NREP or not NREP:
+        p.append(u"%d %s" % (N - NREP, plural(N - NREP, "relacja", "relacje", "relacji")))
+    if NREP:
+        p.append(u"%d %s" % (NREP, plural(NREP, "replika", "repliki", "replik")))
+    return ", ".join(p)
 if K == 0 and not pool_bad and not alarms:
-    subj = u"%s %s %s: OK, %d %s" % (tag, LABEL, day, N, plural(N, "relacja", "relacje", "relacji"))
+    subj = u"%s %s %s: OK, %s" % (tag, LABEL, day, count_words())
 else:
     parts = []
     if alarms:
         parts.append(u"ALARM: %s" % ("; ".join(alarms) if len(alarms) == 1 else u"%d %s" % (len(alarms), plural(len(alarms), "alarm", "alarmy", u"alarmów"))))
     if K:
-        parts.append(u"%d z %d relacji wymaga uwagi" % (K, N))
+        parts.append(u"%d z %d relacji wymaga uwagi" % (K, N) if not NREP else
+                     u"%d z %d (%s) wymaga uwagi" % (K, N, count_words()))
     for p in pool_bad:
         parts.append("pula %s %s %s" % (p[0], p[1], p[2]))
     subj = u"%s %s %s: %s" % (tag, LABEL, day, ", ".join(parts))
@@ -1816,13 +2019,14 @@ else:
 out.append(u"%s  %s   pule: %s" % (LABEL, time.strftime("%Y-%m-%d %H:%M", NOW),
            "   ".join("%s %s %s" % tuple(p) for p in pools) or "brak"))
 out.append("")
-w = min(max([len(x["name"]) for x in order] + [7]), 30)
+HDR = u"RELACJA / REPLIKA" if NREP else u"RELACJA"
+w = min(max([len(x["name"]) for x in order] + [len(HDR)]), 30)
 def cut(s, n):
     return s if len(s) <= n else s[:n - 3] + "..."
 # Variant A (owner 2026-11-04): no kind column -- "migawki lokalne" told migawki-a from
 # migawki-b nothing; what tells relations apart is in DO ZROBIENIA and in the attachment.
 w2 = max([11] + [len(x["newest_cell"]) for x in order])
-out.append("%-*s  %-*s  %s" % (w, "RELACJA", w2, "NAJNOWSZA", "STAN"))
+out.append("%-*s  %-*s  %s" % (w, HDR, w2, "NAJNOWSZA", "STAN"))
 out.append("%s  %s  %s" % ("-" * w, "-" * w2, "-" * max(4, 74 - w - w2 - 2)))
 for x in order:
     out.append(u"%-*s  %-*s  %s" % (w, cut(x["name"], w), w2, x["newest_cell"], x["state"]))
@@ -1865,7 +2069,7 @@ if E.get("DG_QUIET") == "1":
     out.append("")
     out.append(u"Ten list jest dowodem, że droga alertu na tym hoście działa.")
     out.append(u"Jeśli kolejny nie przyjdzie -- to jest alarm.")
-    out.append(u"Kadencja: ZFS_DIGEST_QUIET=%s w /etc/zfs-alert.conf." % E.get("DG_QUIET_WHEN", ""))
+    out.append(u"Kadencja: ZFS_DIGEST_QUIET=%s -- %s." % (E.get("DG_QUIET_WHEN", ""), E.get("DG_QUIET_SRC", "")))
 body = "\n".join(out) + "\n"
 
 # --- the attachment: dark, monospace, one section per relation (palette in C) ---
@@ -1886,7 +2090,7 @@ for x in order:
             rows.append(u"<tr class='%s'><td>%s</td><td class='o'>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td>"
                         u"<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
                 cls(j), h(j["task"]), h(obj(j)),
-                h(when(j["lw"])) + ("" if j["rc"] in ("0", "") else " rc=" + h(j["rc"])), j["n"], ("%d / %d" % (j["f"], j["w"])) if j["w"] else "%d" % j["f"],
+                h(when(j["lw"])) + ("" if j["rc"] in ("0", "") else " " + h(rc_text(j["rc"]))), j["n"], ("%d / %d" % (j["f"], j["w"])) if j["w"] else "%d" % j["f"],
                 h(j["vol"]) if copy else "-", h(j["rate"]) if copy else "-", h(j["dlast"]),
                 h(dfmt(j["avg"])), h(dfmt(j["max"] if dfmt(j["avg"]) != "-" else -1)), h(j["err"]) if cls(j) in ("err", "skip") else h(j.get("past") or "") if j["f"] else ""))
             if copy:

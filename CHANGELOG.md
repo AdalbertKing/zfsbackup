@@ -6,6 +6,72 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.46] — 2026-12-07
+
+### Vacuum replicas in F6 and the delete plan (REV-20261207-B04)
+
+- **A replica with vacuum is shown as one.** F6 said "collector history -- the disk gets the
+  snapshots that are already there" and "History: all snapshots"; it says "vacuum", what the
+  disk keeps per family, and `list-replicas` says `vacuum` instead of `all`.
+- **Deleting a relation names the replicas that live on it.** A passive replica over a dataset
+  the relation snapshots gets nothing new after the delete; the plan (and the GUI's Del) says so.
+
+### Report rows, counts and cadence; last run of local snapshots (REV-20261207-B03)
+
+- **Two cron lines with the same label are no longer one dataset.** The run logs know a
+  run only by its label, so two lines sharing one ("pve0-data" for hdd/data and rpool/data)
+  are one row. The row named only the first line's dataset beside both lines' runs. It now
+  names the datasets of every line, sums their volume, and says "(2 linie crona)".
+- **The report counts replicas apart from relations.** The subject said "OK, 2 relacje"
+  for one relation and one replica; it says "OK, 1 relacja, 1 replika", and the table
+  header is "RELACJA / REPLIKA" when there is a replica.
+- **The cadence line names where the value came from**: the environment, settings.ini
+  (`[alerts] all_ok_mail`), the conf file or the default. It always said
+  /etc/zfs-alert.conf.
+- **GUI: the last run of local snapshots.** A snapshot-only relation writes no transfer
+  record, so F3 said "no entry in the transfer history" beside "Calls 1, errors 0". It
+  shows the last run from the cron logs now.
+- **No "/proc/N/cmdline: No such file" lines in cron.log** from the report when a process
+  ends while the list of running jobs is read.
+
+### Interrupted runs, retry, restore, export and warnings (REV-20261207-B02)
+
+- **A run that was killed is no longer invisible.** A job killed in the middle (kill -9, a
+  reboot) writes no end mark. The run counts and the GUI counted only finished runs, so the
+  report said "4 runs, 0 errors" for five starts and the GUI said "OK". A start with no end
+  mark and no running process of that job is now an interrupted run. It counts as a run and as
+  a failure. When it is the newest run, the GUI and the report say "PRZERWANY". A run still in
+  progress is not counted. If the process list cannot be read, nothing changes. The disk line
+  of the replica panel now says "pełna kopia z" (complete copy) for the disk's
+  current marker.
+- **Retry in the new-relation wizard works after a later step failed.** With "make our own"
+  (`--own-snapshots`), a failure after the relation became active (the tier table, for
+  example) left Retry refused with "is active already". The same answer again now passes, and
+  the retry goes on to the failed step.
+- **`restore` with repeated `--from-copy`/`--onto`** adds each one to its list, in order,
+  like the comma form. Before, only the last pair was used, and the plan showed it alone.
+- **Export of a local relation keeps its exclusions.** `export-relation` did not write a local
+  relation's `--exclude-child`/`--exclude-family`, so an import rebuilt it without them. They
+  are now read from the relation's config section, the way edit-relation reads them.
+- **rc=8 (a run without guest freeze) is a warning in the GUI too**, as in the mail: "bez
+  zamrożenia" instead of "błąd przebiegu" (also in F2's grouped rows), "OSTRZEŻENIE rc=8" as the last run, and the calls
+  line counts warnings ("błędów 0, ostrzeżeń 1").
+
+### Report and replica fixes (REV-20261207-B01)
+
+- **An empty replica run no longer marks the disk current.** When a source had no snapshot yet,
+  the engine said "nothing to copy" with success, and the disk was recorded as up to date: the
+  age monitor stayed green on a disk that held nothing. The disk is now current only when it
+  holds a snapshot of the replica's family for every source; otherwise the run says why.
+- **Replica rows in the weekly report show what was copied.** "dopisane" and "transfer" read
+  "-" for every replica. The row now takes the replica's sources and disk from
+  `list-replicas`, and the engine's own byte count. That count is also used on a host whose
+  logs start inside the window, when the job's first run there was already recorded.
+- **"bez biegu w oknie" only for a job that had time to run.** With a few minutes or hours of
+  logs, daily snapshots, hourly prunes and daily replicas were listed as missing. A job is
+  listed only once the logs cover its own cron period. "(źródło)" is no longer shown on these
+  jobs for a relation with no copy (none of its jobs, run or not, copies).
+
 ## [1.0.45] — 2026-12-06
 
 ### Lab walk of 1.0.44 (2026-12-06): restore, import, cron identity
