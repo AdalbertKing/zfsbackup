@@ -6,6 +6,56 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.50] — 2026-12-08
+
+### Scratch files in /tmp (REV-20261208-B15)
+
+- **A refused command leaves nothing in the temp directory.** A local-backup refused inside one
+  of its checks left its candidate config there, and a refusal over an unreadable crontab left
+  its copy of the crontab. Both are now removed when the command refuses.
+
+### Monitoring an added dataset, scrubbing the medium (REV-20261208-B14)
+
+- **An added dataset is monitored from the moment it is added.** `set-datasets` (the relationship's
+  dataset list in the GUI) gives a dataset added to a relationship its own `monitor_since`: its age is
+  measured from that moment, so its monitors do not alarm before its first snapshots are due (the GUI
+  shows WAITING). Datasets
+  already in the relationship keep their start. gen-cron takes the later of the section's and the
+  template's start. A new tier (`set-tiers`) already started its monitor when it was added.
+- **The scrub due every 30 days has no time limit.** `MEDIA_SCRUB_WAIT` now defaults to 0: the export of
+  a medium waits until the scrub that falls due ends, instead of pausing it after an hour. On a
+  slow medium the export, and the disk's slot, are held for as long as the scrub runs (about 3 h on the
+  field medium). Setting `MEDIA_SCRUB_WAIT` to a number of seconds restores a limit.
+
+### Prune log noise and floor ownership (REV-20261208-B13)
+
+- **Prune logs say what matters.** A prune that finds nothing of its family no longer writes
+  "No snapshots found ..." for every dataset and tier on every run (`-v` still shows it). A replica
+  prune skipping a medium dataset that does not exist yet no longer prints zfs's own "cannot open ..."
+  before its SKIPPED line; a real listing failure still shows it.
+- **A reserved-prefix floor follows its relationship's template.** After a template change, an
+  `[excluded:]` floor with the same `keep` is marked as the new template's when no other relationship
+  on the host still uses the old one. With another relationship still on it, the marker stays. If any
+  relationship record cannot be read, the marker also stays, and a failed rewrite of the marker stops
+  the command before anything is installed.
+
+### Owner notes, small defects (REV-20261208-B12)
+
+- **F2 history moves at once.** The history view (Ctrl-K) re-read every engine statistics record for
+  every row on each redraw: 4.1-12.8 s per cursor move on a lab collector. The records are now indexed once
+  per data refresh; a move takes tens of milliseconds and the numbers are the same.
+- **A GUI left without a terminal ends.** A GUI started through `su` kept running after its SSH session
+  dropped (no hangup signal reaches it) and used most of a CPU core; it now notices the terminal is gone
+  and exits.
+- **The same template again says what it does.** Choosing a relationship's current template once more
+  rebuilds its sections; the pending change reads "(rebuilt from the template)" instead of "d30h24 -> d30h24".
+- **An ext4 root is not a deploy problem.** On Proxmox VE installed on Debian (root on ext4), the
+  missing `rpool/ROOT/pve-1` is a plain line instead of a "!!!" warning; any other missing dataset still
+  warns.
+- **Editing a replica with its medium away: the first-copy estimate counts only the new data.** A source already in the replica
+  is listed on its own line (a full copy only onto a medium that does not hold it yet) instead of as a
+  first copy; editing a replica no longer adds a blank line to the config each time.
+
 ## [1.0.49] — 2026-12-08
 
 ### After the local-snapshots incident (REV-20261207-B11)

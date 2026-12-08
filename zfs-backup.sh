@@ -3300,7 +3300,7 @@ Resolve manually: give the new relationship's profile a different template ident
     # same text every other section comes from, so a profile that fails to
     # render cannot half-apply here.
     local prefix
-    local -a floor_prefixes=() floor_keeps=()
+    local -a floor_prefixes=() floor_keeps=() floor_reown=()
     if [ -n "${PROFILE_EXCL_FILE:-}" ] && [ -r "${PROFILE_EXCL_FILE:-}" ]; then
         local _fl_pfx="" _fl_keep=""
         while IFS= read -r _fl_line; do
@@ -3390,10 +3390,31 @@ Resolve manually: give the new relationship's profile a different template ident
                     die "[excluded:$prefix] in $file fences that family at keep=$_have, and profile '$PROFILE_ACTIVE' requires keep=$keep -- the config protects it LESS than the policy this relationship is being created under. Neither value is ours to pick: proceeding would give this relationship a weaker prune guard than its own profile declares, and raising the floor here would rewrite the prune command of every relationship already in this file. Make them agree, in the profile or in the config, and re-run. No floor was written and nothing was installed."
                 fi
                 [ "$_hr" -gt "$_kr" ] && log "[excluded:$prefix] in $file already fences that family at keep=$_have, more strongly than profile '$PROFILE_ACTIVE' asks (keep=$keep) -- keeping it, because nothing marks it as another profile's declaration and an operator's hand-made hardening is theirs to keep"
+                # #167 (owner 2026-12): a relationship moved from template A to B leaves A's name on
+                # the floor. When the numbers agree and no other relationship on this host still
+                # names A, the floor is B's now -- rewritten in PASS 2, after every refusal.
+                local _exc="${PROFILE_NS_AS:-}"; _exc="${_exc#relacja-}"
+                if [ -n "$_owner" ] && [ "$_owner" != "$PROFILE_ACTIVE" ] && [ "$_hr" -eq "$_kr" ]; then
+                    # Only a complete, readable inventory that names nobody (rc 1) moves the
+                    # owner; in use (0) or unknown (2) keeps the existing marker.
+                    local _fu=0
+                    floor_owner_in_use "$_owner" "$_exc" || _fu=$?
+                    if [ "$_fu" -eq 1 ]; then
+                        floor_reown+=("$prefix|$_owner")
+                    elif [ "$_fu" -eq 2 ]; then
+                        log "[excluded:$prefix] in $file stays owned by '$_owner': the relationship records could not all be read, so whether another relationship still uses '$_owner' is unknown"
+                    fi
+                fi
             fi
         done
         # PASS 2: write what is genuinely missing. Nothing here can refuse any
         # more -- every reason to refuse was exhausted above.
+        local _ro
+        for _ro in ${floor_reown[@]+"${floor_reown[@]}"}; do
+            floor_marker_reown "$file" "${_ro%%|*}" "${_ro#*|}" "$PROFILE_ACTIVE" \
+                || die "could not rewrite the owner of [excluded:${_ro%%|*}] in $file ('${_ro#*|}' -> '$PROFILE_ACTIVE'). The file was not rewritten in place. Nothing was installed."
+            log "[excluded:${_ro%%|*}] in $file: owner '${_ro#*|}' -> '$PROFILE_ACTIVE' (same keep; no relationship here uses '${_ro#*|}' any more)"
+        done
         for _i in "${!floor_prefixes[@]}"; do
             prefix="${floor_prefixes[$_i]}"
             grep -qF "[excluded:$prefix]" "$file" 2>/dev/null && continue
@@ -3596,9 +3617,10 @@ crontab_of_or_die() {   # <user> <outfile>
     # The reading half lives in lib-cron.sh now, so "an unreadable crontab is
     # not an empty one" has ONE definition instead of one per program. Only the
     # die() belongs here: the library reports, the caller decides how loudly to
-    # stop.
+    # stop. #194: the outfile is the caller's mktemp, and a refusal here never returns to the
+    # caller to remove it -- so it goes before the die, not left in /tmp.
     cron_read "$1" "$2" \
-        || die "$CRON_ERR -- this check exists to stop two identities running the same jobs. Nothing has been changed."
+        || { rm -f "$2"; die "$CRON_ERR -- this check exists to stop two identities running the same jobs. Nothing has been changed."; }
 }
 
 # REV-20260804-043: normalizes ONLY the mutable host in a generated pull
@@ -7251,6 +7273,50 @@ floor_markers_orphan() {
     local rc=$?; rm -f "$tmp"; return $rc
 }
 
+# floor_owner_in_use <profile> [except relationship] -- 0 when a relationship record on this host
+# still names the profile (PROFILE or SOURCE_PROFILE), or, for a relacja-<name> owner, when that
+# relationship still exists. The relationship being rebuilt does not count (#167).
+# 1 ONLY when the whole inventory was read and nothing names it. 2 when that cannot be known: the
+# records directory is not a readable directory, a record cannot be read, or a field read fails
+# (REV-20261208-B13 round 2). The caller moves a floor's owner on 1 alone; unknown keeps the marker.
+floor_owner_in_use() {
+    local want="$1" except="${2:-}" f n v rc
+    [ -d "$CLIENTS_DIR" ] && [ -r "$CLIENTS_DIR" ] && [ -x "$CLIENTS_DIR" ] || return 2
+    case "$want" in
+        relacja-*) n="${want#relacja-}"; [ "$n" != "$except" ] && [ -e "$(client_conf_path "$n")" ] && return 0; return 1 ;;
+    esac
+    for f in "$CLIENTS_DIR"/*.conf; do
+        [ -e "$f" ] || [ -L "$f" ] || continue      # the unmatched glob of an empty directory
+        n="${f##*/}"; n="${n%.conf}"
+        [ -n "$except" ] && [ "$n" = "$except" ] && continue
+        [ -f "$f" ] && [ -r "$f" ] || return 2
+        for v in PROFILE SOURCE_PROFILE; do
+            v="$(record_get "$f" "$v" 2>/dev/null)"; rc=$?
+            [ "$rc" -eq 0 ] || return 2
+            [ "$v" = "$want" ] && return 0
+        done
+    done
+    return 1
+}
+
+# floor_marker_reown <config> <prefix> <old profile> <new profile> -- the owner line of ONE
+# [excluded:<prefix>] section, when it names <old>; nothing else in the file moves (#167).
+floor_marker_reown() {
+    local f="$1" tmp
+    tmp=$(mktemp "$(dirname "$f")/.zfsbackup-floor.XXXXXX") || return 1
+    awk -v h="[excluded:$2]" -v old="$3" -v new="$4" '
+        /^[ \t]*\[/ { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t); inx = (t == h) }
+        inx && index($0, "# managed-by: zfs-backup.sh profile=") {
+            v = substr($0, index($0, "profile=") + 8); sub(/[ \t\r]+$/, "", v)
+            if (v == old) { print "\t# managed-by: zfs-backup.sh profile=" new; next } }
+        { print }' "$f" >"$tmp" \
+        && [ -s "$tmp" ] \
+        && chmod --reference="$f" "$tmp" \
+        && mv -f "$tmp" "$f"
+    # The file is replaced by rename, never rewritten in place: a failure leaves it whole.
+    local rc=$?; [ "$rc" -eq 0 ] || rm -f "$tmp"; return $rc
+}
+
 floor_rank() {   # <keep value> -> comparable integer on stdout
     case "$1" in
         all)         printf '%s' 2147483647 ;;
@@ -7300,7 +7366,9 @@ replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> 
         { print }
     ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
     {
-        printf '\n'
+        # #190: one blank line between sections -- the strip above leaves the one that stood
+        # before the old section, and a second one piled up on every edit.
+        if [ -s "$tmp" ] && [ -n "$(tail -n 1 "$tmp")" ]; then printf '\n'; fi
         printf '[replica:%s]\n' "$name"
         printf '\tsource    = %s\n' "$source"
         printf '\tdst       = %s\n' "$dst"
@@ -9535,10 +9603,26 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
     # size here, next to the medium's free space when the pool is imported -- the wizard
     # shows these lines before EXECUTE. Only sources with no copy on the medium yet (the
     # gate refuses at attach with the same numbers, first_copy_bytes).
-    local _need=0 _new="" _nb _free=""
+    local _need=0 _new="" _nb _free="" _had="" _rf2 _imp=0 _oldb=0 _old=""
+    # #190 (Site-B 2026-12-07): adding one dataset to an existing replica listed every
+    # source as a first copy (593G, 58 h) when only the new one (210G) was -- the medium was
+    # not imported, so `zfs list` could not see the copies. With the medium out, a source
+    # already in this replica's record gets its own line: it is a full copy only onto a
+    # medium of the rotation that does not hold it yet. Imported, the medium decides.
+    zpool list -H -o name "$pool" >/dev/null 2>&1 && _imp=1
+    if [ "$_imp" -eq 0 ]; then
+        for _rf2 in ${config:+"$config"} ${SCHEDULE_CONF_GLOB:-/etc/zfs-snapshot-all/jobs.*.conf}; do
+            [ -r "$_rf2" ] || continue
+            _had="$_had $(awk -v h="[replica:$name]" '
+                function trim(x) { sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x); return x }
+                /^[ \t]*\[/ { inr = (trim($0) == h); next }
+                inr && trim($0) ~ /^source[ \t]*=/ { v = trim($0); sub(/^[^=]*=[ \t]*/, "", v); gsub(/,/, " ", v); print v; exit }' "$_rf2")"
+        done
+    fi
     for _s2 in "${sources[@]}"; do
         zfs list -H -o name "$dst/$_s2" >/dev/null 2>&1 && continue
-        _nb="$(first_copy_bytes "$rec" "$_s2")" || { _new=""; break; }
+        _nb="$(first_copy_bytes "$rec" "$_s2")" || { _new=""; _old=""; break; }
+        case " $_had " in *" $_s2 "*) _oldb=$(( _oldb + _nb )); _old="$_old $_s2"; continue ;; esac
         _need=$(( _need + _nb )); _new="$_new $_s2"
     done
     if [ -n "$_new" ]; then
@@ -9557,6 +9641,7 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
             echo ">>> first copy:$_new -- about $(iec_bytes "$_need"), '$dst' has $(iec_bytes "$_free") free"
         fi
     fi
+    [ -z "$_old" ] || echo ">>> already in this replica:$_old -- about $(iec_bytes "$_oldb") more, as a full copy only onto a medium that does not hold them yet (otherwise incremental)"
 
     local resolver_user; resolver_user="$(cron_target_user)"
     cron_context_resolve adopt "$config" "$resolver_user" "" ""
@@ -10834,6 +10919,7 @@ cmd_local_backup() {
     # -- apply the shared fail-closed guard before inventing one; ensure_cron_config
     # then adds the profile templates/floors idempotently.
     local cand; cand=$(mktemp) || die "mktemp failed"
+    workfile_track "$cand"   # #194: a die() inside a called function left it in /tmp
     # mktemp gives 0600 and this file is rendered by the TARGET ACCOUNT, not by
     # root -- gencron_as_target runs the account's own gen-cron on it. At 0600 it
     # simply could not be read, and the failure surfaced as gen-cron saying "no
@@ -18324,11 +18410,15 @@ cmd_remove_source() {
 # written: the old -X / exclude_child_N are dropped (a [-] root is listed child by child).
 # Ownership is relation_sources' rule. Sections of nobody, or of another relationship, are
 # copied through untouched, in place.
-relation_rewrite_sections() {   # <config> <name> <entries file>
+relation_rewrite_sections() {   # <config> <name> <entries file> [added datasets, '|'-joined]
     local cfg="$1" name="$2" ent="$3" cur
     cur=$(relation_sources "$name" "$cfg" | cut -f1 | sed 's/^[^:]*://') || return 1
     [ -n "$cur" ] || return 1
-    awk -v N="$name" -v CUR="$(printf '%s\n' "$cur" | paste -sd'|' -)" -v ENTF="$ent" '
+    # #189 (field 2026-12-07, owner: "monitorujemy od czasu jego dodania"): a dataset added to a
+    # relationship gets its own monitor_since = now in its sections, so the age monitor measures
+    # it from its addition, not from the relationship's start. A section's own monitor_since is
+    # kept across rewrites; the sibling's is never copied onto another dataset.
+    awk -v N="$name" -v CUR="$(printf '%s\n' "$cur" | paste -sd'|' -)" -v ENTF="$ent" -v ADDED="${4:-}" -v NOW="$(date +%s)" '
         function owner_ok(i) { return (mb[i] == N || (mb[i] == "" && pl[i] == N)) }
         function belongs(p, s) { return (p == s || substr(p, length(p) - length(s)) == ":" s \
                                        || substr(p, length(p) - length(s)) == "/" s) }
@@ -18339,6 +18429,7 @@ relation_rewrite_sections() {   # <config> <name> <entries file>
         }
         BEGIN {
             nc = split(CUR, cs, "|")
+            na = split(ADDED, ad, "|"); for (a = 1; a <= na; a++) isnew[ad[a]] = 1
             ne = 0
             while ((getline l < ENTF) > 0) { if (l == "") continue; split(l, f, "\t"); ne++; eds[ne] = f[1]; erec[ne] = f[2] }
         }
@@ -18349,6 +18440,7 @@ relation_rewrite_sections() {   # <config> <name> <entries file>
             line = $0; sub(/^[ \t]+/, "", line)
             if (line ~ /^# managed-by: zfs-backup\.sh client=/) { v = line; sub(/.*client=/, "", v); sub(/[ \t].*/, "", v); mb[ns] = v }
             else if (line ~ /^pair_label[ \t]*=/) { v = line; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]+$/, "", v); pl[ns] = v }
+            else if (line ~ /^monitor_since[ \t]*=/) { v = line; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]+$/, "", v); since_of[hdr[ns]] = v }
         }
         END {
             sib = cs[1]
@@ -18367,11 +18459,13 @@ relation_rewrite_sections() {   # <config> <name> <entries file>
                 for (e = 1; e <= ne; e++) for (t = 1; t <= ns; t++) {
                     if (!tmpl[t]) continue
                     ds = eds[e]; rv = (kind[t] == "prune") ? (erec[e] == "flat" ? "yes" : "no") : erec[e]
-                    print "[" kind[t] ":" subst_tail(path[t], sib, ds) "]"
+                    nh = "[" kind[t] ":" subst_tail(path[t], sib, ds) "]"
+                    print nh
                     hasrec = 0
                     for (j = 1; j <= nl[t]; j++) {
                         b = body[t, j]; line = b; sub(/^[ \t]+/, "", line)
                         if (line ~ /^exclude_child_[0-9]+[ \t]*=/) continue
+                        if (line ~ /^monitor_since[ \t]*=/) continue
                         if (line ~ /^recursive[ \t]*=/) { sub(/=.*/, "= " rv, b); hasrec = 1 }
                         else if (line ~ /^src[ \t]*=/) { v = b; sub(/^[^=]*=[ \t]*/, "", v); sub(/=.*/, "= ", b); b = b subst_tail(v, sib, ds) }
                         else if (line ~ /^notify[ \t]*=/) { gsub(base(sib), base(ds), b) }
@@ -18380,6 +18474,8 @@ relation_rewrite_sections() {   # <config> <name> <entries file>
                         print b
                     }
                     if (!hasrec && (rv != "no")) printf "\trecursive    = %s\n", rv
+                    if (nh in since_of) printf "\tmonitor_since = %s\n", since_of[nh]
+                    else if (ds in isnew) printf "\tmonitor_since = %s\n", NOW
                 }
             }
         }' "$cfg"
@@ -18492,7 +18588,7 @@ cmd_set_datasets() {
     assert_no_foreign_managed_block "$CRON_CONFIG"
     local workfile; workfile=$(mktemp "$(dirname "$CRON_CONFIG")/.zfsbackup-work.XXXXXX") || die "set-datasets: mktemp failed next to $CRON_CONFIG"
     workfile_track "$workfile"
-    relation_rewrite_sections "$CRON_CONFIG" "$name" "$entf" > "$workfile" \
+    relation_rewrite_sections "$CRON_CONFIG" "$name" "$entf" "$(IFS='|'; printf '%s' "${added[*]+"${added[*]}"}")" > "$workfile" \
         || die "set-datasets: could not rewrite the sections of '$name' -- nothing here was replaced"
     chmod 0644 "$workfile" 2>/dev/null || :
     gencron_as_target -c "$workfile" >/dev/null 2>&1 \
