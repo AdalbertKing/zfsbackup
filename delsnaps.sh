@@ -193,6 +193,7 @@ declare -a PROTECT_SPECS=()
 # before any dataset is processed so a multi-dataset/-R run shares one
 # consistent "now" rather than drifting between datasets.
 GFS_MODE=false
+SELF_PROVEN=false   # -S: prev_<name>_<own GUID> only (#S1)
 declare -A GFS_KEEP=()
 # Preserves an environment-provided override (see the GFS_NOW assignment
 # below, and its comment, for why) -- this bare declaration must NOT clobber
@@ -578,6 +579,7 @@ usage() {
     echo "   -F clear-cut: zfs destroy -R (also removes descendant snapshots and dependent clones)"
     echo "   -A a dataset that does not exist is nothing to prune: SKIPPED, not an error (a replica medium before its first copy)"
     echo "   -B bookmark mode: prune snapsend.sh/snapget.sh's per-target bookmarks instead of snapshots"
+    echo "   -S only snapshots snapget renamed (#S1): local zfsbackup:s1-prev=<name>, named prev_<name>_<own GUID>"
     echo "   -G GFS ladder: -H/-D/-W/-M/-Y become cascading tiers instead of a flat summed count"
     echo "   -c/-K/-O: SSH cipher / private key / extra -o option, same as snapsend.sh/snapget.sh"
     echo "   -P <prefix>:<keep>: protect only the <keep> newest reserved snapshots per dataset"
@@ -753,6 +755,30 @@ delete_snapshots() {
     # is only meaningful within one dataset's own chain.
     build_protected_set "$all_snapshots"
 
+    # -S (#S1, REV-20261208-B17): only snapshots snapget RENAMED itself are disposable. A
+    # snapshot is selected only when ALL hold: its zfsbackup:s1-prev property is set LOCALLY
+    # (snapget sets it right before the rename; a property that arrived with a received copy
+    # has source "received"), and its name is exactly prev_<that value>_<its own full GUID>.
+    # An administrator's prev_ snapshot, a copy from elsewhere, any other: never selected.
+    local -A _self_ok=()
+    if [ "$SELF_PROVEN" = true ]; then
+        local _sp_list _sp_mark _sp_n _sp_g _sp_v
+        local -A _sp_guid=()
+        if ! _sp_list=$(run_zfs "$ruser" "$rhost" list -H -o name,guid -s creation -t snapshot "${ds}" 2>/dev/null)            || ! _sp_mark=$(run_zfs "$ruser" "$rhost" get -H -o name,value -s local -d 1 -t snapshot zfsbackup:s1-prev "${ds}" 2>/dev/null); then
+            echo "Error: could not list the snapshot GUIDs or zfsbackup:s1-prev marks for $ds_label (-S)" >&2
+            emit_stats "$ds_label" "$pat" "failed" "$(( $(date +%s) - ds_start ))" 0 0
+            EXIT_CODE=1
+            return 1
+        fi
+        while IFS=$'	' read -r _sp_n _sp_g; do
+            [ -n "$_sp_n" ] && [ -n "$_sp_g" ] && _sp_guid[$_sp_n]=$_sp_g
+        done <<< "$_sp_list"
+        while IFS=$'	' read -r _sp_n _sp_v; do
+            [ -n "$_sp_n" ] && [ -n "$_sp_v" ] && [ -n "${_sp_guid[$_sp_n]:-}" ] || continue
+            [ "${_sp_n#*@}" = "prev_${_sp_v}_${_sp_guid[$_sp_n]}" ] && _self_ok[$_sp_n]=1
+        done <<< "$_sp_mark"
+    fi
+
     local filtered=()
     local line snapname
     while IFS= read -r line; do
@@ -763,6 +789,10 @@ delete_snapshots() {
             continue
         fi
         if [[ "$snapname" == "${pat}"* ]]; then
+            if [ "$SELF_PROVEN" = true ] && [ -z "${_self_ok[$line]:-}" ]; then
+                dbg "Skipping ${line}: -S, no local zfsbackup:s1-prev mark matching its name and GUID (not renamed by snapget)"
+                continue
+            fi
             filtered+=("$line")
         fi
     done <<< "$all_snapshots"
@@ -1260,6 +1290,7 @@ while [ "$#" -gt 0 ]; do
         -F) CLEARCUT=true; shift ;;
         -B) BOOKMARK_MODE=true; shift ;;
         -G) GFS_MODE=true; shift ;;
+        -S) SELF_PROVEN=true; shift ;;
         -v|--verbose) DEBUG=true; shift ;;
         -p) PORT="$2"; shift 2 ;;
         -p*) PORT="${1#-p}"; shift ;;

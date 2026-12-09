@@ -427,7 +427,18 @@ as before); the GUI sends --replace with its whole form:
                                     mirroring the collector (no -M); own family only
                                     [--exclude-child=REGEX]... children of a source left
                                     out (-X in the section's flags; needs recursion)
-                                    [--history=all|newest|auto:N]
+                                    [--history=all|newest|auto:N] how much of the gap
+                                    travels on LATER runs (all = every snapshot in
+                                    between); it does not change the first copy.
+                                    [--first-copy=newest|second-oldest] (with --passive)
+                                    newest (default): the first copy is each dataset's
+                                    newest snapshot, so the history on the medium starts
+                                    at the first copy; older snapshots of the source
+                                    never reach it. second-oldest ("with full history"):
+                                    the first copy starts at each dataset's second-
+                                    oldest snapshot (weekly, monthly or yearly; else the
+                                    newest), the rest follows on the next run; the
+                                    oldest is left out (B17, #204).
                                     [--notify=TEXT] [--plan|--install] [--yes]
                                     [--monitor-warn=9d --monitor-crit=14d] -- by default
                                     derived from the schedule (daily 2d/4d, weekly
@@ -767,6 +778,17 @@ Inspection / teardown:
                                     and show-config remains the byte-exact authority.
   zfs-backup.sh save-profile --from=NAME --as=NAME2
                                     [--tier=TIER --field=value ...]...
+  zfs-backup.sh migrate-templates [--plan]
+                                    hidden templates left by older versions: records
+                                    naming one (or relacja-*) get no template, the
+                                    hidden files move to <template dir>.retired-DATE.
+                                    deploy.sh runs it at every update (B16).
+  zfs-backup.sh migrate-nocopy [--plan]
+                                    a snapshots-only local relationship from before
+                                    1.0.48 has no dst line, so a [defaults] dst made
+                                    it a copy: its sections get a blank dst and its
+                                    cron is re-rendered. deploy.sh runs it at every
+                                    update (B17).
   zfs-backup.sh save-profile --from-relation=REL --as=NAME2
                                     a new template from what relationship REL runs
                                     NOW (its [relation:] block: tiers, cadence,
@@ -781,11 +803,8 @@ Inspection / teardown:
                                     template based on NAME, Enter + 'e' = change an own one).
                                     [--description=TEXT] [--force]
                                     [--drop-tier=T] [--add-tier=T [--keep|--retain|--quiesce=..]]
-                                    [--method=gfs|age|flat] [--hidden] -- --hidden marks a
-                                    relationship's own template (relacja-NAME): F5 and
-                                    the GUI template lists do not show it (list-profiles
-                                    --json carries "hidden"); a copy without
-                                    --hidden is an ordinary template.
+                                    [--method=gfs|age|flat] -- a saved template is
+                                    always visible; --hidden is refused (B16).
                                     Open an existing template, change it, save it as
                                     your own -- into /etc/zfs-snapshot-all/profiles,
                                     never into the package directory (the next
@@ -4238,6 +4257,22 @@ assert_target_block_not_clobbered() {   # <config whose render is about to be in
             # not lost -- but only lines carrying its own pair label, and only
             # while the new block still runs that relationship at all. Every
             # other line is held to the seven rules above. Speaks.
+            # B16 (#197): the same monitor with its start (-S) added or moved -- a refreshed
+            # snaponly relationship of an older version. Identical but for that one flag.
+            case "$line" in
+                *check-snap-age.sh*)
+                    local _sn _sp _stwin=""
+                    _sn=$(printf '%s\n' "$line" | sed -E 's/ -S [0-9]+ / /')
+                    while IFS= read -r _sp; do
+                        [ -n "$_sp" ] || continue
+                        [ "$(printf '%s\n' "$_sp" | sed -E 's/ -S [0-9]+ / /')" = "$_sn" ] && { _stwin="$_sp"; break; }
+                    done <<< "$proposed"
+                    if [ -n "$_stwin" ]; then
+                        warn "  age monitor: its start (-S) is set or moved, the job itself stays:"
+                        warn "    $line"
+                        continue
+                    fi ;;
+            esac
             if [ -n "${EDIT_RELATION_NAME:-}" ] \
                && printf '%s\n' "$line" | grep -qF -- " -L $EDIT_RELATION_NAME " \
                && printf '%s\n' "$proposed" | grep_q -F -- " -L $EDIT_RELATION_NAME "; then
@@ -7348,7 +7383,7 @@ floor_rank() {   # <keep value> -> comparable integer on stdout
 # other people's sections and comments somebody wrote by hand.
 replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> <recursive 0|1> <media> <notify> <history> [warn] [crit] [passive 0|1]
     local file="$1" name="$2" source="$3" dst="$4" sched="$5" pref="$6" rec="$7" media="$8" notify="$9"
-    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}" monoff="${20:-}"
+    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}" monoff="${20:-}" fcopy="${21:-}"
     local tmp; tmp=$(mktemp) || return 1
     # REV-20261202-B04 round 3: the header as gen-cron reads it ('#' ends the line,
     # trimmed, kind and name trimmed around ':') -- "[replica: x]" or a CR at the end
@@ -7390,6 +7425,8 @@ replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> 
         [ "$sched" != on-insert ] && [ "$oninsert" = yes ] && printf '\ton_insert = yes\n'
         [ -n "$keep" ] && printf '\tkeep      = %s\n' "$keep"
         [ -n "$vacuum" ] && printf '\tvacuum    = %s\n' "$vacuum"
+        # 'newest' is gen-cron's default; only the other choice is written.
+        [ "$fcopy" = second-oldest ] && printf '\tfirst_copy = second-oldest\n'
         [ "$rraw" = 1 ] && printf '\traw       = yes\n'
         :
     } >> "$tmp" || { rm -f "$tmp"; return 1; }
@@ -9136,6 +9173,7 @@ replica_carry_installed() {
                           esac ;;
             keep)         _rcg --keep || { keep="$_rcv"; _rcn="$_rcn keep"; } ;;
             vacuum)       _rcg --vacuum || { vacuum="$_rcv"; _rcn="$_rcn vacuum"; } ;;
+            first_copy)   _rcg --first-copy || { first_copy="$_rcv"; _rcn="$_rcn first_copy"; } ;;
             flags)        replica_carry_flags "$_rcv" || exit 1; _rcn="$_rcn flags" ;;
             on_insert)    _rcoi="$_rcv" ;;
             media_guids)  _rcmg="$_rcv" ;;
@@ -9353,7 +9391,7 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
         return $?
     fi
     local name="" source="" dst="" sched="" pref="replica_" rec=1 media="removable" notify="" history=""
-    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0 vacuum=""
+    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0 vacuum="" first_copy=""
     local -a xchild=() mguids=()
     local config="" do_install=0 assume_yes=0 a _ans xfam="" xother="" xverbatim="" mon_off=""
     # --source IS REPEATABLE, and also takes a comma list, so a front end can
@@ -9423,6 +9461,13 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
                                                ''|*[!0-9]*) die "add-replica: --history=$history -- auto: takes a count, e.g. --history=auto:3" ;;
                                            esac ;;
                                *) die "add-replica: --history=$history -- expected 'all' (every snapshot in between, the default), 'newest' (only the diff to the newest) or 'auto:N' (let the engine decide, measured in this dataset's own snapshot intervals). It only matters when a common snapshot survived: once retention has eaten it, the bookmark anchors a single diff whatever this says." ;;
+                           esac ;;
+            # B17 (#204): the replica "with full history" -- its first copy starts at the
+            # second-oldest snapshot, the history follows on the next run (snapget.sh).
+            --first-copy=*) first_copy="${a#*=}"
+                           case "$first_copy" in
+                               newest|second-oldest) ;;
+                               *) die "add-replica: --first-copy=$first_copy -- expected 'newest' (the default: the medium's history starts at the first copy) or 'second-oldest' (the source's history except its oldest snapshot)" ;;
                            esac ;;
             --config=*)    config="${a#*=}" ;;
             --recursive=*) case "${a#*=}" in yes|1|true) rec=1 ;; no|0|false) rec=0 ;; *) die "add-replica: --recursive takes yes or no" ;; esac ;;
@@ -9642,6 +9687,25 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
         fi
     fi
     [ -z "$_old" ] || echo ">>> already in this replica:$_old -- about $(iec_bytes "$_oldb") more, as a full copy only onto a medium that does not hold them yet (otherwise incremental)"
+    # #203/#204 (owner 2026-12-08): say where the medium's history starts. A passive replica's
+    # first copy is each dataset's newest snapshot (snapget.sh, #46/#47), so what the source
+    # holds before it never reaches the medium unless first_copy = second-oldest.
+    if [ -n "$_new" ] && [ "$passive" = 1 ]; then
+        local _hs _hn=0 _hd=0 _ho=""
+        for _hs in $_new; do
+            read -r _hn _hd _ho < <(zfs list -H -p -t snapshot -o name,creation -s creation \
+                $([ "$rec" = 1 ] && echo -r || echo -d 1) "$_hs" 2>/dev/null | awk -v n="$_hn" -v d="$_hd" -v o="$_ho" '
+                $1 ~ /@(__replicate_|vzdump|__migration__)/ { next }
+                { ds = $1; sub(/@.*/, "", ds); if (!(ds in seen)) { seen[ds] = 1; d++ } n++
+                  if (o == "" || $2 < o) o = $2 }
+                END { print n, d, o }')
+        done
+        if [ "$first_copy" = second-oldest ]; then
+            echo ">>> history: each dataset's first copy starts at its second-oldest snapshot (a weekly, monthly or yearly one; otherwise the newest). Its oldest is left out; the rest of its history follows on the next run."
+        elif [ "$(( _hn - _hd ))" -gt 0 ] && [ -n "$_ho" ]; then
+            echo ">>> history: the first copy is each dataset's newest snapshot -- the history on the medium starts there. The $(( _hn - _hd )) older snapshot(s) on the source (the oldest from $(date -d "@$_ho" '+%Y-%m-%d' 2>/dev/null)) do not reach it. --first-copy=second-oldest takes them, except each dataset's oldest."
+        fi
+    fi
 
     local resolver_user; resolver_user="$(cron_target_user)"
     cron_context_resolve adopt "$config" "$resolver_user" "" ""
@@ -9693,7 +9757,7 @@ REPEOF
             || { rm -f "$cand"; die "could not create the candidate config"; }
     fi
     replica_section_upsert "$cand" "$name" "$source" "$dst" "$sched" "$pref" "$rec" "$media" "$notify" "$history" "$mon_warn" "$mon_crit" "$passive" "$xflags" \
-        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" "$vacuum" "$mon_off" \
+        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" "$vacuum" "$mon_off" "$first_copy" \
         || { rm -f "$cand"; die "could not compose the [replica:$name] section"; }
     # THE GATE (REV-20261202-B04 round 3): an edit without --replace changes only
     # what it names. The old section is the one in the pinned copy -- or, when the
@@ -9830,11 +9894,11 @@ cmd_list_replicas() {
     # Parsed with awk rather than sourced: a config is data, never a program.
     local rows; rows=$(awk '
         /^\[replica:/ {
-            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc
+            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc
             name=$0; sub(/^\[replica:/,"",name); sub(/\]$/,"",name)
-            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; vc=""; next
+            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; vc=""; fc=""; next
         }
-        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc; name="" } next }
+        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc; name="" } next }
         name != "" {
             line=$0; sub(/^[ \t]+/,"",line)
             k=line; sub(/[ \t]*=.*$/,"",k)
@@ -9853,9 +9917,10 @@ cmd_list_replicas() {
             else if (k=="on_insert" && v ~ /^(yes|1|true)$/) oi="yes"
             else if (k=="keep") kp=v
             else if (k=="vacuum") vc=v
+            else if (k=="first_copy") fc=v
             else if (k=="raw" && v ~ /^(yes|1|true)$/) rw="yes"
         }
-        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc }
+        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc }
     ' "$config")
 
     local gate="$SCRIPT_DIR/zfs-media-gate.sh"
@@ -9871,7 +9936,7 @@ cmd_list_replicas() {
     # in the recursive slot: every field after the empty one shifted left.
     # Measured 2026-09-09 on pve9 with a temporary config. `|` cannot occur in a
     # dataset name, a cron schedule or a prefix.
-    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw vc; do
+    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw vc fc; do
         [ -n "$name" ] || continue
         pool="${dst%%/*}"
         present="unknown"; last=""
@@ -9979,8 +10044,8 @@ JSRC
             # media_key (W19b): the key file of an encrypted medium, by the pool name of
             # dst -- known without the disk in the slot.
             local _mk="$MEDIA_KEY_DIR/${dst%%/*}.key"; [ -s "$_mk" ] || _mk=""
-            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s"}' \
-                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid"
+            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s"}' \
+                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid"
         else
             # #152 (pve1 2026-12-07): a replica with vacuum keeps its own retention, not "all"
             # of the collector's history; the column says so and the families follow below.
@@ -14837,6 +14902,53 @@ snaponly_reaim() {   # <workfile> <name> <account@host> <ssh_flags>
 #   * re-renders from the profile ONLY when asked (edit-relation --profile=,
 #     the GUI's "Użyj szablonu" / "Harmonogram i retencja"): rerender=1.
 #
+# snaponly_fill_monitor_since <workfile> <name> -- B16 (#197): a snaponly relationship created
+# before monitor_since existed has monitored tiers without it, so check-snap-age runs without
+# -S and measures a family that has no snapshot yet from the DATASET's creation (CRITICAL on a
+# yearly tier for months). Re-activating it in place (activate-client NAME) fills the missing
+# field -- and only that -- with the relationship's start (CREATED_AT of its record, the value
+# its sections would carry had it been created today), or now when the record has none. A tier
+# without a monitor and a tier that has the field are left as they are.
+snaponly_fill_monitor_since() {
+    local wf="$1" name="$2" ca since tmp
+    ca=$(record_get "$(client_conf_path "$name")" CREATED_AT 2>/dev/null)
+    since=""
+    [ -n "$ca" ] && since=$(date -d "$ca" +%s 2>/dev/null)
+    case "$since" in ''|*[!0-9]*) since=$(date +%s) ;; esac
+    tmp=$(mktemp "$(dirname "$wf")/.zfsbackup-since.XXXXXX") || die "snaponly: mktemp failed next to $wf"
+    awk -v h="[template:snaponly__${name}__" -v s="$since" '
+        function flush(   i, last) {
+            if (!insec) return
+            last = n
+            while (last > 0 && buf[last] ~ /^[ \t]*$/) last--
+            for (i = 1; i <= last; i++) print buf[i]
+            if (warn && !have) { print "\tmonitor_since = " s; added++ }
+            for (i = last + 1; i <= n; i++) print buf[i]
+            n = 0; insec = 0
+        }
+        /^[ \t]*\[/ {
+            flush()
+            t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t)
+            if (index(t, h) == 1) { insec = 1; warn = 0; have = 0; n = 0; buf[++n] = $0; next }
+        }
+        insec {
+            buf[++n] = $0
+            if ($1 == "monitor_warn" || $1 == "monitor_crit") warn = 1
+            if ($1 == "monitor_since") have = 1
+            next
+        }
+        { print }
+        END { flush(); print added + 0 > "/dev/stderr" }' "$wf" > "$tmp" 2> "$tmp.n" \
+        || { rm -f "$tmp" "$tmp.n"; die "snaponly: could not read $wf"; }
+    local added; added=$(cat "$tmp.n" 2>/dev/null); rm -f "$tmp.n"
+    if [ "${added:-0}" -gt 0 ]; then
+        mv_preserving_mode "$tmp" "$wf" || { rm -f "$tmp"; die "snaponly: could not rewrite $wf"; }
+        log "activate: '$name' -- $added monitored tier(s) had no monitor_since; set to the relationship's start ($since), so the age monitor counts from there"
+    else
+        rm -f "$tmp"
+    fi
+}
+
 # Sets SNAPONLY_REUSED (1 = installed sections kept) and SOURCE_PRUNE_EMITTED_DS
 # (the datasets the grant checks and the probe run on).
 snaponly_prepare_workfile() {   # <workfile> <name> [rerender 0|1]
@@ -14859,6 +14971,7 @@ snaponly_prepare_workfile() {   # <workfile> <name> [rerender 0|1]
         return 0
     fi
     SNAPONLY_REUSED=1
+    snaponly_fill_monitor_since "$wf" "$name"
     local sflags; sflags="$(source_prune_sflags)"
     if [ "${scopes[0]%%:*}" != "${LOAD_ACCOUNT}@${LOAD_HOST}" ]; then
         log "activate: '$name' moves from '${scopes[0]%%:*}' to '${LOAD_ACCOUNT}@${LOAD_HOST}' (the record's endpoint) -- section names and ssh_flags follow, the policy stays"
@@ -20900,6 +21013,244 @@ profile_from_relation() {   # <name> -> path of a profile file (rc 1 after die's
     printf '%s' "$out"
 }
 
+# migrate-templates [--plan] -- B16 (#196, owner 2026-12-08: "B", by itself at every update).
+# Hosts installed before 2026-12-04 still carry hidden templates: files in the host's
+# template directory marked `hidden = yes` (the wizard's relacja-<NAME>, -fastprune), and
+# records whose PROFILE / SOURCE_PROFILE name one of them or a relacja-* name. A relationship
+# runs from its config, not from those files (PROFILE says only what it was created from),
+# so the migration is the state set-tiers leaves anyway:
+#   1. every PROFILE / SOURCE_PROFILE naming a hidden host template, or relacja-*, is emptied;
+#   2. only when every record was read and rewritten, the hidden files are MOVED (not deleted)
+#      to <template dir>.retired-<date>/, where list-profiles does not look.
+# Factory templates in the package are not touched. Idempotent: a second run finds nothing.
+# Any record it cannot read or rewrite leaves every file where it is (rc 1).
+templates_migrate() {   # <plan 0|1> -> stdout: one line per change; rc 1 on a failure
+    local plan="$1" f n v fld fail=0 changed=0 noinv=0
+    local -A hid=()
+    if [ -d "$PROFILE_USER_ROOT" ]; then
+        for f in "$PROFILE_USER_ROOT"/*.conf; do
+            [ -f "$f" ] || continue
+            v=$(section_field "$f" "[profile]" hidden | tr -d '[:space:]')
+            case "$v" in yes|true|1) hid[$(profile_name_of "$f")]="$f" ;; esac
+        done
+    fi
+    # Round 2 (REV-20261208-B16): the hidden files move only after a POSITIVE inventory --
+    # the record directory listed without error, every record read. An absent directory
+    # proves nothing (a hidden template exists only beside a relationship), so it keeps them.
+    local list=""
+    if ! list=$(clients_conf_list); then
+        if [ -e "$CLIENTS_DIR" ]; then
+            echo "the relationship records in $CLIENTS_DIR cannot be listed -- left as they are"
+            fail=1
+        else
+            noinv=1   # nothing to rewrite; the hidden files below still stay
+        fi
+    fi
+    if [ -n "$list" ]; then
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            n="${f##*/}"; n="${n%.conf}"
+            [ -f "$f" ] && [ -r "$f" ] || { echo "record $f: not readable -- left as it is"; fail=1; continue; }
+            local -a rep=()
+            for fld in PROFILE SOURCE_PROFILE; do
+                v=$(record_get "$f" "$fld" 2>/dev/null) || { echo "record $n: $fld cannot be read -- left as it is"; fail=1; continue 2; }
+                [ -n "$v" ] || continue
+                v=$(profile_name_of "$v")
+                if [ -n "${hid[$v]+x}" ] || [ "${v#relacja-}" != "$v" ]; then
+                    rep+=("$fld" "")
+                    echo "record $n: $fld=$v -> empty (no template)"
+                fi
+            done
+            [ "${#rep[@]}" -gt 0 ] || continue
+            changed=1
+            [ "$plan" -eq 1 ] && continue
+            record_replace_fields "$f" "${rep[@]}" || { echo "record $n: could not be rewritten -- left as it is"; fail=1; }
+        done <<< "$list"
+    fi
+    [ "${#hid[@]}" -gt 0 ] || { [ "$fail" -eq 0 ]; return; }
+    if [ "$fail" -ne 0 ]; then
+        echo "hidden templates kept in $PROFILE_USER_ROOT: a record could not be read or rewritten"
+        return 1
+    fi
+    if [ "$noinv" -eq 1 ]; then
+        echo "hidden templates kept in $PROFILE_USER_ROOT: no relationship directory $CLIENTS_DIR to check them against"
+        return 1
+    fi
+    local dest; dest="$PROFILE_USER_ROOT.retired-$(date +%Y%m%d)"
+    for n in "${!hid[@]}"; do
+        echo "template $n (hidden): $PROFILE_USER_ROOT -> $dest"
+        [ "$plan" -eq 1 ] && continue
+        retire_file "${hid[$n]}" "$dest" || { echo "template $n: could not be moved -- left as it is"; fail=1; }
+    done
+    [ "$fail" -eq 0 ]
+}
+
+# Move <file> into <dir> WITHOUT ever overwriting what is there (REV-20261208-B16 round 2).
+# The same name already retired: an identical copy -> the source goes (nothing is lost);
+# a different one -> the source lands as <name>.2, .3, ... The move is proved by the source
+# being gone and the destination existing; anything else is rc 1, with the source kept.
+retire_file() {   # <file> <dir> -> stdout: a line when the name was already taken
+    local src="$1" dir="$2" base dst i=2
+    base="${src##*/}"
+    mkdir -p "$dir" && chmod 0700 "$dir" || return 1
+    dst="$dir/$base"
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
+            echo "  $base: an identical copy is already in $dir -- the hidden file is removed"
+            rm -f "$src" && [ ! -e "$src" ]
+            return
+        fi
+        while [ -e "$dir/$base.$i" ] || [ -L "$dir/$base.$i" ]; do i=$((i + 1)); done
+        dst="$dir/$base.$i"
+        echo "  $base: $dir already holds a different $base -- kept; this one goes to ${dst##*/}"
+    fi
+    mv -n "$src" "$dst" || return 1
+    [ ! -e "$src" ] && [ -f "$dst" ]
+}
+
+cmd_migrate_templates() {
+    local plan=0 a
+    for a in "$@"; do
+        case "$a" in
+            --plan) plan=1 ;;
+            --yes|-y) ;;
+            *) die "migrate-templates: unknown option '$a' (known: --plan --yes)" ;;
+        esac
+    done
+    [ "$(id -u)" -eq 0 ] || die "migrate-templates: run as root -- it rewrites relationship records"
+    local out rc=0
+    out=$(templates_migrate "$plan") || rc=$?
+    if [ -z "$out" ]; then
+        log "migrate-templates: no hidden templates and no record naming one -- nothing to do"
+    else
+        printf '%s\n' "$out"
+        [ "$plan" -eq 1 ] && log "plan only -- nothing was changed (run again without --plan)"
+    fi
+    return "$rc"
+}
+
+# B17 (#199a): a local "snapshots only" relationship installed before 1.0.48 has
+# a [dataset:] section with NO dst line. gen-cron then takes a [defaults] dst, and
+# the cron copies the source there (field, 2026-12-07: 803G). Since 1.0.48 the
+# writer puts a blank `dst =` in such a section; this gives the old ones the same
+# line and re-renders their cron through the ordinary install door. Only sections
+# that local-backup itself wrote for that relationship's own roots are touched
+# (marker `local-backup source=<root>`); a section with any dst line is left.
+nocopy_section_add_blank_dst() {   # <file> <root> <relationship> -> rc 0 added, 1 nothing to add, 2 error, 3 no dst but not this relationship's
+    # Round 2 (REV-20261208-B17): the section must be this relationship's own -- written by
+    # local-backup for this root (marker) AND carrying its name (pair_label = <relationship>).
+    # A section that says neither is not touched. rc 2 (a read or a rewrite that failed) is
+    # never the same answer as "nothing to add".
+    local f="$1" r="$2" rel="$3" tmp m pl
+    [ -f "$f" ] && [ -r "$f" ] || return 2
+    m=$(local_backup_section_marker "$f" "[dataset:$r]")
+    [ "$m" = "source=$r" ] || return 1
+    awk -v want="[dataset:$r]" '
+        $0 == want { inside = 1; next }
+        inside && /^\[/ { exit }
+        inside && /^[ \t]*dst[ \t]*=/ { found = 1 }
+        END { exit found ? 1 : 0 }' "$f"
+    case $? in 0) ;; 1) return 1 ;; *) return 2 ;; esac
+    # A dst is missing, but the section does not name this relationship: not ours to prove.
+    pl=$(section_field "$f" "[dataset:$r]" pair_label | tr -d '[:space:]')
+    [ "$pl" = "$rel" ] || return 3
+    tmp=$(mktemp "$(dirname "$f")/.zfsbackup-nocopy.XXXXXX") || return 2
+    awk -v want="[dataset:$r]" '
+        function out() { if (!done) { print "\tdst          ="; done = 1 } }
+        $0 == want { inside = 1; print; next }
+        inside && (/^\[/ || /^[ \t]*$/) { out(); inside = 0 }
+        { print }
+        END { if (inside) out() }' "$f" > "$tmp" && mv_preserving_mode "$tmp" "$f" \
+        || { rm -f "$tmp"; return 2; }
+}
+
+# The relationship records, read positively: stdout one path per line (sorted); rc 1 when
+# the directory is absent, unreadable or cannot be listed. "No record" is only rc 0 with an
+# empty list -- a listing that failed is never an empty one (REV-20261208-B16/B17 round 2).
+clients_conf_list() {
+    local out
+    [ -d "$CLIENTS_DIR" ] && [ -r "$CLIENTS_DIR" ] && [ -x "$CLIENTS_DIR" ] || return 1
+    out=$(find "$CLIENTS_DIR" -mindepth 1 -maxdepth 1 -name '*.conf' 2>/dev/null) || return 1
+    [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort
+}
+
+nocopy_migrate() {   # <plan 0|1> -> stdout: one line per change or failure; rc 1 on a failure
+    # Round 2 (REV-20261208-B17): every field is read with its status (a malformed or
+    # unreadable value stops that relationship, never reads as "empty = no copy"), the
+    # section must name the relationship, and a relationship is migrated whole or not at
+    # all -- one root that fails leaves its config and crontab untouched and says so.
+    local plan="$1" f n cfg user roots r tmp changed bad fail=0 list ct mode
+    [ -e "$CLIENTS_DIR" ] || return 0   # no relationship directory: no relationship to migrate
+    list=$(clients_conf_list) || { echo "the relationship records in $CLIENTS_DIR cannot be listed -- nothing changed"; return 1; }
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        n="${f##*/}"; n="${n%.conf}"
+        [ -f "$f" ] && [ -r "$f" ] || { echo "relationship $n: record not readable -- left as it is"; fail=1; continue; }
+        mode=$(record_get "$f" RUX_MODE "") || { echo "relationship $n: RUX_MODE cannot be read -- left as it is"; fail=1; continue; }
+        [ "$mode" = local ] || continue
+        ct=$(record_get "$f" CLIENT_TARGET "") || { echo "relationship $n: CLIENT_TARGET cannot be read -- left as it is"; fail=1; continue; }
+        [ -z "$ct" ] || continue
+        cfg=$(record_get "$f" CRON_CONFIG "") && user=$(record_get "$f" LOCAL_USER "") \
+            && roots=$(record_get "$f" REQUESTED_DATASETS "") \
+            || { echo "relationship $n: a field of its record cannot be read -- left as it is"; fail=1; continue; }
+        [ -n "$cfg" ] && [ -f "$cfg" ] && [ -n "$roots" ] || continue
+        tmp=$(mktemp "$(dirname "$cfg")/.zfsbackup-nocopy.XXXXXX") || { echo "relationship $n: mktemp failed -- left as it is"; fail=1; continue; }
+        cp -p "$cfg" "$tmp" || { rm -f "$tmp"; echo "relationship $n: could not copy $cfg -- left as it is"; fail=1; continue; }
+        changed=0; bad=0; part=0
+        for r in ${roots//,/ }; do
+            nocopy_section_add_blank_dst "$tmp" "$r" "$n"
+            case $? in
+                0) changed=1
+                   echo "relationship $n: [dataset:$r] gets a blank dst -- snapshots only, a [defaults] dst no longer turns it into a copy" ;;
+                1) ;;
+                3) echo "relationship $n: [dataset:$r] has no dst, but its pair_label does not name '$n' -- left as it is; check it by hand"; part=1 ;;
+                *) bad=1; echo "relationship $n: [dataset:$r] could not be read or rewritten" ;;
+            esac
+        done
+        if [ "$bad" -eq 1 ]; then
+            rm -f "$tmp"; fail=1
+            echo "relationship $n: NOT migrated -- $cfg and the crontab are as they were"
+            continue
+        fi
+        # A root whose section names another relationship is not proved: the run says the
+        # migration of this one is PARTIAL and fails (rc 1), its own sections still migrate.
+        if [ "$part" -eq 1 ]; then
+            fail=1
+            echo "relationship $n: PARTIAL -- a root's section does not name it and keeps no dst; only its own sections are migrated"
+        fi
+        if [ "$changed" -eq 0 ] || [ "$plan" -eq 1 ]; then rm -f "$tmp"; continue; fi
+        if ( LOCAL_USER="$user"; atomic_replace_and_install "$cfg" "$tmp" ) >/dev/null 2>&1; then
+            echo "relationship $n: cron re-rendered from $cfg"
+        else
+            rm -f "$tmp"
+            echo "relationship $n: the cron was NOT re-rendered -- $cfg and the crontab are as they were"
+            fail=1
+        fi
+    done <<< "$list"
+    [ "$fail" -eq 0 ]
+}
+
+cmd_migrate_nocopy() {
+    local plan=0 a
+    for a in "$@"; do
+        case "$a" in
+            --plan) plan=1 ;;
+            --yes|-y) ;;
+            *) die "migrate-nocopy: unknown option '$a' (known: --plan)" ;;
+        esac
+    done
+    [ "$(id -u)" -eq 0 ] || die "migrate-nocopy: run as root -- it rewrites cron configs"
+    local out rc=0
+    out=$(nocopy_migrate "$plan") || rc=$?
+    if [ -z "$out" ]; then
+        log "migrate-nocopy: no snapshot-only relationship without a blank dst -- nothing to do"
+    else
+        printf '%s\n' "$out"
+        [ "$plan" -eq 1 ] && log "plan only -- nothing was changed (run again without --plan)"
+    fi
+    return "$rc"
+}
+
 cmd_save_profile() {
     # --ask (owner note 24, 2026-10-09): Ins on F5 = --ask --from=NAME (a new
     # template based on it), 'e' = --ask --edit=NAME (change an own one).
@@ -20912,7 +21263,7 @@ cmd_save_profile() {
         [ -n "$_af" ] || die "save-profile --ask needs --from=NAME (a new template based on it) or --edit=NAME"
         template_dialog new "$_af"; return $?
     fi
-    local from="" from_rel="" as="" tier="" desc="" method="" force=0 hidden=0 a
+    local from="" from_rel="" as="" tier="" desc="" method="" force=0 a
     # ftier: the tier each field belongs to -- the --tier= given LAST before it.
     # One call can change several tiers (owner note 24: the F5 dialog asks every
     # tier in turn); a single --tier= reads exactly as before.
@@ -20928,7 +21279,10 @@ cmd_save_profile() {
             --method=*)      method="${a#*=}" ;;
             --description=*) desc="${a#*=}" ;;
             --force)         force=1 ;;
-            --hidden)        hidden=1 ;;
+            # B16 (#196, owner 2026-12-04: "no hidden templates"): a template is a visible
+            # crib or nothing. Saving a hidden one is refused; a template is saved as a
+            # plain, visible file.
+            --hidden)        die "save-profile: --hidden was removed -- a template is visible or it is not a template (owner, 2026-12-04). Save it without --hidden. Nothing was written." ;;
             --*=*)           fname+=("${a%%=*}"); fname[${#fname[@]}-1]="${fname[${#fname[@]}-1]#--}"
                              fvalue+=("${a#*=}"); ftier+=("$tier") ;;
             -*)              die "save-profile: unknown option '$a'" ;;
@@ -21062,12 +21416,9 @@ cmd_save_profile() {
             { print }' "$work" > "$work.drop" && mv -f "$work.drop" "$work" \
             || { rm -rf "$workdir"; die "save-profile: could not remove tier '$d' -- nothing was written"; }
     done
-    # HIDDEN (owner 2026-10-09, P4: "ukryty szablon relacji"): a relationship built by
-    # hand -- the tier table instead of a ready template -- gets a template of its own,
-    # relacja-<NAME>, which F5 and the template lists do not show. The mark is never
-    # inherited: a copy is visible unless --hidden says otherwise, so "save the
-    # relationship's settings as a template" yields an ordinary one.
-    set_or_remove_section_field "$work" "[profile]" hidden "$([ "$hidden" -eq 1 ] && echo yes)" \
+    # No hidden templates (owner 2026-12-04; B16 #196): the mark of a factory template
+    # copied here is dropped, so every saved template is visible.
+    set_or_remove_section_field "$work" "[profile]" hidden "" \
         || { rm -rf "$workdir"; die "save-profile: could not write the hidden mark -- nothing was written"; }
     if [ -n "$desc" ]; then
         set_or_remove_section_field "$work" "[profile]" description "$desc" \
@@ -25963,6 +26314,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         list-profiles)    shift; cmd_list_profiles "$@" ;;
         delete-profile)   shift; cmd_delete_profile "$@" ;;
         save-profile)     shift; cmd_save_profile "$@" ;;
+        migrate-templates) shift; cmd_migrate_templates "$@" ;;
+        migrate-nocopy) shift; cmd_migrate_nocopy "$@" ;;
         monitor)          shift; cmd_monitor "$@" ;;
         list-jobs)        shift; cmd_list_jobs "$@" ;;
         show-scope)       shift; cmd_show_scope "$@" ;;

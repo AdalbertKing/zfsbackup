@@ -337,12 +337,18 @@ Full flags: `zfs-backup.sh --help`. Verbs without `--yes` only plan.
 
 `add-replica` options worth knowing: `--passive` (no snapshots of its own, it carries the existing ones;
 `--exclude-family=A,B` skips families such as `__replicate_`), `--keep=N` (the medium keeps its own N
-newest snapshots), `--vacuum='family:N ...'` with `--passive` (the vacuum: no mirror, what the source destroys stays on the medium, which keeps the N newest of each named family; families not listed are never pruned, unless their name starts with a listed one -- then they count with it; in the GUI three variants -- 10 daily, 8 weekly and 12, 36 or 60 monthly, hourly and yearly not copied (`--exclude-family`), daily at 4:00 by default; other numbers only here; it must run more often than the source's shortest retention window), `--media-guid=GUID` (the disks of the replica by pool GUID, repeat for a rotation),
+newest snapshots), `--vacuum='family:N ...'` with `--passive` (the vacuum: no mirror, what the source destroys stays on the medium, which keeps the N newest of each named family; families not listed are never pruned, unless their name starts with a listed one -- then they count with it; an old copy whose name the source reused is renamed `prev_<name>_<GUID>`, and the vacuum keeps 7 of those per dataset (`prev_:N` sets the number), pruning only those the rename marked with a local `zfsbackup:s1-prev` property (a copy that arrived with the mark is never pruned); in the GUI three variants -- 10 daily, 8 weekly and 12, 36 or 60 monthly, hourly and yearly not copied (`--exclude-family`), daily at 4:00 by default; other numbers only here; it must run more often than the source's shortest retention window), `--media-guid=GUID` (the disks of the replica by pool GUID, repeat for a rotation),
 `--on-insert=yes` (also run when the disk is plugged in), `--schedule=auto|'30 2 * * *'|on-insert`,
 `--history=all|newest|auto:N` (what the **later** runs carry: every snapshot in between -- the default --,
 only the diff to the newest, or the engine's choice; it says nothing once the last common snapshot is
 gone and the bookmark is left). A replica's first copy starts at the newest snapshot, so older ones
-are not on the medium; later snapshots arrive with the next runs.
+are not on the medium; later snapshots arrive with the next runs. `--first-copy=second-oldest` (with
+`--passive`; in the GUI "Kopia kolektora z pełną historią") starts it at each dataset's second-oldest
+snapshot instead, when that one is a weekly, monthly or yearly one; the next run brings the rest, and
+only the oldest is left out. The plan says where the medium's history starts.
+`migrate-nocopy [--plan]` (root; deploy runs it at every update): a snapshots-only local relationship
+installed before 1.0.48 gets a blank `dst =` and a re-rendered cron, so a `[defaults] dst` cannot turn
+it into a copy.
 A run of one replica never overlaps another: the second ends with rc 75. A first copy that cannot fit
 on the disk is refused before anything is written. An encrypted dataset without its key loaded goes
 only as `--raw` (an encrypted copy); without `--raw` the command refuses at once instead of failing on

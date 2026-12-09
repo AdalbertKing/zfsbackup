@@ -1820,7 +1820,7 @@ _allow_fields relation  tiers gfs $RELATION_ENGINE_FIELDS
 #   * and there are N of them, which is the whole point.
 #
 # The name in the header is just a label -- it names the medium, not a dataset.
-_allow_fields replica  source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum
+_allow_fields replica  source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum first_copy
 _allow_fields excluded  keep
 # [snaponly:<[user@]host:dataset>] (REV-20261017-152 round 1): snapshots on a
 # REMOTE source, taken from here by `snapget.sh -s`, with NO copy anywhere. The
@@ -3632,7 +3632,11 @@ build_replica_section() {
                 i|T) die "[replica:$name]: vacuum with -$_vl in flags ('$flags') -- the vacuum collects every snapshot in between; -$_vl skips them. Drop -$_vl." ;;
             esac
         done
-        local _vt _vf _vn _vo _vseen=""
+        # #S1 (REV-20261208-B17): every vacuum replica also prunes prev_ -- the old copies snapget
+        # renamed when the source reused a name -- by count (default 7, Owner 2026-12-08; prev_:N
+        # sets it), and only those whose name ends in their own GUID (delsnaps -S). No other
+        # family may overlap prev_, or it would count those copies without that proof.
+        local _vt _vf _vn _vo _vseen="prev_"
         for _vt in $vacuum; do
             _vf="${_vt%:*}"; _vn="${_vt##*:}"
             case "$_vt" in *:*) ;; *) die "[replica:$name]: vacuum entry '$_vt' -- expected <family>:<count>, e.g. automated_hourly:48" ;; esac
@@ -3640,6 +3644,7 @@ build_replica_section() {
             # At most 6 digits (REV-20261129-B01 B1): a longer count overflowed delsnaps'
             # arithmetic into a negative keep, which destroyed the whole family.
             case "$_vn" in ''|*[!0-9]*|0*|???????*) die "[replica:$name]: vacuum $_vf:$_vn -- how many of that family the medium keeps, a whole number from 1 to 999999" ;; esac
+            [ "$_vf" = prev_ ] && continue
             for _vo in $_vseen; do
                 case "$_vf" in "$_vo"*) die "[replica:$name]: vacuum families '$_vo' and '$_vf' -- one is the start of the other, and delsnaps matches the start of a name, so '$_vo' would count both" ;; esac
                 case "$_vo" in "$_vf"*) die "[replica:$name]: vacuum families '$_vf' and '$_vo' -- one is the start of the other, and delsnaps matches the start of a name, so '$_vf' would count both" ;; esac
@@ -3652,6 +3657,18 @@ build_replica_section() {
     # nothing there ever pruned them (measured on pve9b, 2026-10-12: keep = 2 left
     # 2 replica_ plus every automated_hourly of the gap). An explicit history wins.
     [ -n "$keep" ] && [ -z "$history" ] && [ -z "$hist_flags" ] && hist_flags="-i"
+    # B17 (#204, owner 2026-12-08): first_copy = second-oldest -- the replica "with full
+    # history". Its first copy into an empty medium starts at the second-oldest snapshot
+    # (weekly, monthly or yearly), not the newest; the next run sends the rest with -I.
+    # snapget.sh decides per dataset and says which (see --first-copy there).
+    local first_copy; first_copy="$(resolve_field first_copy "$sec" "" "")" || first_copy=""
+    case "$first_copy" in
+        ''|newest) ;;
+        second-oldest)
+            [ "$passive" = 1 ] || die "[replica:$name]: first_copy = second-oldest needs passive = yes -- only a passive replica copies the snapshots that are already on the source"
+            hist_flags="${hist_flags:+$hist_flags }--first-copy=second-oldest" ;;
+        *)  die "[replica:$name]: first_copy='$first_copy' -- expected newest (the default: the first copy is the newest snapshot) or second-oldest (the first copy starts at the second-oldest, the history follows)" ;;
+    esac
     # AN ENCRYPTED SOURCE SENT ENCRYPTED (owner 2026-10-12, asked "wszystko
     # zaszyfrowane" / "zrodlo zaszyfrowane, kolektor nie"): a relationship that
     # pulls raw (W17) leaves its copy on the collector WITHOUT its key, and a plain
@@ -4842,9 +4859,13 @@ emit_replicas() {
         if [ -n "$keep" ]; then
             _keepcmd="$_vd \"$dst/%s\" \"$prefix\" -M$keep"
         elif [ -n "$vacuum" ]; then
+            local _vprev=7
             for _vt in $vacuum; do
+                [ "${_vt%:*}" = prev_ ] && { _vprev=${_vt##*:}; continue; }
                 _keepcmd="${_keepcmd:+$_keepcmd && }$_vd \"$dst/%s\" \"${_vt%:*}\" -M${_vt##*:}"
             done
+            # #S1: the renamed old copies, proven by their own GUID (-S); see the vacuum check.
+            _keepcmd="${_keepcmd:+$_keepcmd && }$_vd -S \"$dst/%s\" \"prev_\" -M$_vprev"
         fi
         if [ "${#srcs[@]}" -le 1 ]; then
             cmd="$(replica_engine_cmd "$prefix" "$recursive" "$hist" "$flags" "$lp$source" "$dst" "$passive" "$keep" "$vacuum")"

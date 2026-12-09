@@ -6,6 +6,59 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.51] — 2026-12-09
+
+### A replica with a source that has no snapshot (REV-20261208-B18)
+
+- **One copied source makes the medium current.** Since 1.0.46 a replica was marked current only
+  when the medium held a copy of every source, so a source with no snapshot of its own (an empty
+  `rpool/data`) left the relationship never current, and its age monitor counted from the last run
+  before. Now one copied source is enough; each run names the sources with nothing on the medium.
+  A medium with no copy of any source is still not marked current.
+
+### Snapshots-only relationships, replica history, a reused snapshot name (REV-20261208-B17)
+
+- **Old snapshots-only local relationships stop copying at update.** A no-copy section written before
+  1.0.48 had no `dst` line, so a `[defaults] dst` still turned it into a copy. An update now runs
+  `migrate-nocopy`: such a section gets a blank `dst =` and its cron is re-rendered in the same
+  install. Run it by hand (root) with `zfs-backup migrate-nocopy`; `--plan` writes nothing.
+  Only a section that names the relationship (`pair_label`) is changed; a record field that cannot
+  be read, or a section that cannot be rewritten, leaves that relationship as it was and the run
+  fails. A section that names another relationship is reported as a partial migration.
+- **A replica with full history.** `add-replica --first-copy=second-oldest` (gen-cron field
+  `first_copy`, GUI item "Kopia kolektora z pełną historią") starts each dataset's first copy at its
+  second-oldest snapshot when that one is weekly, monthly or yearly; the next run brings the rest
+  with `-I`. Each dataset's oldest snapshot is left out. Otherwise, and by default, the first copy
+  is the newest snapshot. Needs `passive = yes`.
+- **The plan says where the medium's history starts.** The add-replica plan and the GUI say that a
+  default first copy starts the history on the medium and that older source snapshots will not reach
+  it; the CLI plan also gives their number. `--history` is described as governing later runs.
+- **A reused snapshot name no longer stops a passive replica.** When the source destroys a snapshot
+  and makes a new one under the same name (Proxmox weekday snapshots), the old one on the medium is
+  renamed to `prev_<name>_<its GUID>` before the receive, and the log names it. Nothing is
+  destroyed. Before, every run failed with "destination already exists". The rename happens only
+  for a name the run is about to receive. It never happens for a Proxmox-reserved name, or for a
+  snapshot newer than the copy's base. Both sides are read again just before the rename.
+  A vacuum replica keeps 7 such copies per dataset (`prev_:N` in its vacuum field sets
+  another number). The vacuum prunes only a `prev_` snapshot that the rename marked with a locally set
+  `zfsbackup:s1-prev` property, and whose name matches that mark and its own GUID
+  (`delsnaps.sh -S`). Any other `prev_` snapshot is kept, including a copy that arrived with
+  the mark. A delegated account without the ZFS
+  `userprop` and `rename` permissions gets a failed run, and nothing on the medium changes.
+
+### Hidden host templates retired, snaponly monitor start (REV-20261208-B16)
+
+- **Hidden templates are moved out at update.** An update now runs `migrate-templates`: a relationship
+  that names a hidden template (`hidden = yes`) or a `relacja-*` one is shown as "no template", and the
+  hidden files move to `<template dir>.retired-DATE`. Run it by hand (root) with `zfs-backup migrate-templates`;
+  `--plan` shows the changes and writes nothing. `save-profile --hidden` is refused. The files move
+  only when every relationship record was listed and read. A retired file of the same name is never
+  overwritten: a different one is kept and the new one gets a `.2` suffix.
+- **Re-activating a snaponly relationship gives its monitored tiers a start.** `activate-client` on an
+  installed snaponly relationship adds the missing `monitor_since` (the relationship's creation time),
+  so an age monitor no longer alarms for a dataset whose first yearly or monthly snapshot is not due
+  yet. The cron install guard accepts an age monitor whose only change is its start (`-S`).
+
 ## [1.0.50] — 2026-12-08
 
 ### Scratch files in /tmp (REV-20261208-B15)

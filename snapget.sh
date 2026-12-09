@@ -40,6 +40,11 @@ set -o pipefail
 #                    (2026-11-12, W5): pvesr replaces __replicate_ every few
 #                    minutes, so it was nearly always "the newest", and -M never
 #                    removes a reserved family from the target.
+#   --first-copy=second-oldest  With -e: the FIRST copy into a target that does not
+#                    exist yet starts at the second-oldest snapshot (weekly,
+#                    monthly or yearly only), not the newest; the next run sends
+#                    the rest with -I. The oldest is left out (B17 #204). Not with
+#                    -r or -H. Default: newest.
 #   --source-keep=N  After a SUCCESSFUL non-recursive pull of a snapshot this run
 #                    made with -m, destroy on the SOURCE this job's own older
 #                    snapshots (-m prefix + this engine's timestamp, or its
@@ -558,6 +563,7 @@ TARGET_EXACT=0
 USE_EXISTING_SNAPSHOT=0
 declare -a EXCLUDE_SNAPS=()
 SOURCE_KEEP=0      # --source-keep=N (W5, 2026-11-12); 0 = never touch the source
+FIRST_COPY=newest  # --first-copy=newest|second-oldest (B17 #204, 2026-12-08)
 # -q: quiesce the Proxmox guest that owns each SOURCE dataset before
 # snapshotting it. Unlike snapsend.sh's -q, the guest is on the REMOTE host
 # here, so the whole freeze/snapshot/thaw runs in one remote invocation --
@@ -705,6 +711,125 @@ fi
 ###############################################################################
 #BEGIN 2C [SNAPSHOT LIST OPERATIONS]
 ###############################################################################
+# #S1 round 3 (REV-20261208-B17, design e84c70ba, ACCEPTED-WITH-CHANGE). A passive source
+# whose own tool rotates snapshot NAMES (Proxmox "we th fr sa su mo tu", recreated weekly
+# under a new GUID): the medium still holds last week's @we, and the receive of the new @we
+# fails with "destination already exists". Nothing is destroyed: the old target snapshot is
+# RENAMED to prev_<name>_<its own full GUID>, so it stays a recovery point and the vacuum's
+# prev_ family (delsnaps -S) prunes it later by count. Called after the stream decision is
+# final (base, -I/-i, -T auto, bookmark bridge), with the names that stream will carry.
+#   <tgt_base_guid>  GUID of the incremental base as it sits on the target
+#   <first>          "=" (the newest only: -i), "after:<guid>" (every source snapshot after
+#                    that one: -I), "from:<name>" (that one and every later one: the bridge);
+#                    a name the -E step plan steps over is not in the stream
+# A target snapshot is renamed only when ALL hold: its name is in the stream; the name is not
+# a Proxmox-reserved family; its GUID differs from the source's and the source holds its GUID
+# nowhere; it is OLDER than the base on the target (a newer one is a divergent target, which
+# the landing refuses -- and zfs recv -F destroys only snapshots after the base, so a renamed
+# one older than the base survives both a failed and a successful receive); the new name is
+# free. Every name is judged before the first rename, so a refusal changes nothing. Right
+# before each rename both identities and the free name are read again; after it the GUID is
+# checked at the new name and the old name must be gone. A failed or differing read there stops
+# the renames (the earlier ones stay renamed, nothing is destroyed), rc 1, no transfer. Dry run
+# renames nothing.
+s1_rename_collisions() {   # <src> <tgt> <ruser> <rhost> <tgt_base_guid> <first> <latest>
+    local src=$1 tgt=$2 ruser=$3 rhost=$4 bguid=$5 first=$6 latest=$7
+    local t s n g i bpos=-1 start=-1 lpos=-1 now new
+    local -a tn=() sn=() sv=() names=()
+    local -A tg=() tpos=() sgv=() sbyn=()
+    t=$(get_snapshot_guids "$tgt") || return 1
+    s=$(get_snapshot_guids "$src" "$ruser" "$rhost") || return 1
+    while IFS=$'\t' read -r n g; do
+        [ -n "$n" ] && { tpos[$n]=${#tn[@]}; tn+=("$n"); tg[$n]=$g; [ "$g" = "$bguid" ] && bpos=$((${#tn[@]}-1)); }
+    done <<< "$t"
+    while IFS=$'\t' read -r n g; do
+        [ -n "$n" ] && { sn+=("$n"); sv+=("$g"); sgv[$g]=1; sbyn[$n]=$g; }
+    done <<< "$s"
+    for i in "${!sn[@]}"; do
+        [ "${sn[$i]}" = "$latest" ] && lpos=$i
+        case "$first" in
+            after:*) [ "${sv[$i]}" = "${first#after:}" ] && start=$((i+1)) ;;
+            from:*)  [ "${sn[$i]}" = "${first#from:}" ] && start=$i ;;
+        esac
+    done
+    [ "$first" = "=" ] && start=$lpos
+    if [ -z "$bguid" ] || [ "$bpos" -lt 0 ] || [ "$start" -lt 0 ] || [ "$lpos" -lt "$start" ]; then
+        # The stream cannot be placed on the target: say nothing unless a name collides.
+        for i in "${!sn[@]}"; do
+            n=${sn[$i]}
+            if [ -n "${tg[$n]:-}" ] && [ "${tg[$n]}" != "${sv[$i]}" ]; then
+                log 0 "#S1: '${tgt}@${n}' is another snapshot under a source name, but this run's stream could not be placed on the target (base or newest not found) -- nothing renamed; NO transfer for this dataset"
+                return 1
+            fi
+        done
+        return 0
+    fi
+    for ((i=start; i<=lpos; i++)); do names+=("${sn[$i]}"); done
+    local xp xhit
+    local -a _ren=() _reng=()
+    for n in "${names[@]}"; do
+        g=${tg[$n]:-}
+        [ -n "$g" ] && [ "$g" != "${sbyn[$n]}" ] || continue
+        # -E: the step plan steps over an excluded name; it is not received, so not renamed.
+        xhit=0
+        for xp in ${EXCLUDE_SNAPS[@]+"${EXCLUDE_SNAPS[@]}"}; do
+            case "$n" in "$xp"*) xhit=1; break ;; esac
+        done
+        [ "$xhit" -eq 0 ] || [ "$n" = "$latest" ] || continue
+        case "$n" in
+            __replicate_*|vzdump*|__migration__*)
+                log 0 "#S1: '${tgt}@${n}' is another snapshot under a Proxmox-reserved name -- not renamed; the receive decides"
+                continue ;;
+        esac
+        if [ -n "${sgv[$g]:-}" ]; then
+            log 0 "#S1: '${tgt}@${n}' holds a GUID the source still has under another name -- not renamed; NO transfer for this dataset"
+            return 1
+        fi
+        if [ "${tpos[$n]}" -gt "$bpos" ]; then
+            log 0 "#S1: '${tgt}@${n}' is newer than the base on the target -- a divergent target, not renamed; NO transfer for this dataset"
+            return 1
+        fi
+        new="prev_${n}_${g}"
+        if [ -n "${tg[$new]:-}" ]; then
+            log 0 "#S1: '${tgt}@${new}' already exists (GUID ${tg[$new]}) -- '${tgt}@${n}' not renamed, nothing changed; NO transfer for this dataset"
+            return 1
+        fi
+        _ren+=("$n"); _reng+=("$g")
+    done
+    # Every name is judged before the first rename: a refusal above leaves the target as it was.
+    for i in "${!_ren[@]}"; do
+        n=${_ren[$i]}; g=${_reng[$i]}; new="prev_${n}_${g}"
+        if [ "${DRY_RUN:-0}" -eq 1 ]; then
+            log 1 "#S1: would rename '${tgt}@${n}' to '@${new}' -- the source reused this name for a new snapshot"
+            continue
+        fi
+        # Identity right before the mutation: target by name, source by name, the new name free.
+        now=$(get_snapshot_guid "$tgt" "$n") && [ "$now" = "$g" ] \
+            && now=$(get_snapshot_guid "$src" "$n" "$ruser" "$rhost") && [ "$now" = "${sbyn[$n]}" ] \
+            && t=$(get_snapshot_guids "$tgt") && s=$(get_snapshot_guids "$src" "$ruser" "$rhost") \
+            && [[ $'\n'"$t" != *$'\n'"$new"$'\t'* ]] && [[ $'\n'"$s"$'\n' != *$'\t'"$g"$'\n'* ]] || {
+            log 0 "#S1: '${tgt}@${n}' changed or could not be read again before the rename -- nothing renamed; NO transfer for this dataset"
+            return 1; }
+        # The positive mark (round 3 repair): the vacuum's delsnaps -S prunes only a snapshot whose
+        # LOCALLY set zfsbackup:s1-prev names it -- set here, before the rename, so a copy that
+        # carries the property arrives "received", not "local", and is never disposable.
+        if ! zfs set "zfsbackup:s1-prev=${n}" "${tgt}@${n}"; then
+            log 0 "#S1: could not mark '${tgt}@${n}' with zfsbackup:s1-prev (a delegated account needs the 'userprop' permission) -- nothing renamed; NO transfer for this dataset"
+            return 1
+        fi
+        if ! zfs rename "${tgt}@${n}" "${tgt}@${new}"; then
+            log 0 "#S1: could not rename '${tgt}@${n}' to '@${new}' (a delegated account needs the 'rename' permission) -- not renamed; its zfsbackup:s1-prev mark alone makes nothing disposable; NO transfer for this dataset"
+            return 1
+        fi
+        now=$(get_snapshot_guid "$tgt" "$new") && [ "$now" = "$g" ] && t=$(get_snapshot_guids "$tgt") \
+            && [[ $'\n'"$t" != *$'\n'"$n"$'\t'* ]] || {
+            log 0 "#S1: after renaming '${tgt}@${n}' to '@${new}' the target does not read back as expected -- NO transfer for this dataset"
+            return 1; }
+        log 1 "#S1: renamed '${tgt}@${n}' to '@${new}' -- the source reused this name for a new snapshot; the old copy stays until the vacuum's prev_ retention"
+    done
+    return 0
+}
+
 get_sorted_snapshots() {
     local dataset="$1"
     local remote_user="${2:-}"
@@ -2031,6 +2156,24 @@ process_dataset() {
         fi
 
         local latest_snap="${src_snaps[-1]}"
+        # B17 (#204, owner 2026-12-08: "staæ nas na kompromisy"): a replica "with full
+        # history" starts its FIRST copy at the second-oldest snapshot instead of the
+        # newest; the next run carries everything after it with -I. The oldest is left
+        # out on purpose: it is the one retention destroys next, and a days-long full
+        # send of it is what broke pvesr on pve0 (#46/#47, comment at the full send
+        # below). Only a weekly, monthly or yearly snapshot is taken as the start --
+        # it lives weeks, the first copy takes days; otherwise the newest, as before.
+        # Per-dataset pulls only: not with -r (one atomic stream) or -H (send -R).
+        if [ "$FIRST_COPY" = second-oldest ] && [ "$QUIESCE_SNAPPED" -eq 0 ] \
+           && [ "$RECURSIVE" -eq 0 ] && [ "$FULL_HISTORY_SEND" -eq 0 ] && [ "${#src_snaps[@]}" -ge 3 ] \
+           && [ -z "$(zfs list -H -t snapshot -o name -d 1 "$tgt_dataset" 2>/dev/null | sed -n 1p)" ]; then
+            case "${src_snaps[1]}" in
+                *_weekly_*|*_monthly_*|*_yearly_*)
+                    log 1 "First copy from the second-oldest snapshot @${src_snaps[1]} -- the oldest, @${src_snaps[0]}, is left out; the $(( ${#src_snaps[@]} - 2 )) snapshot(s) after it follow with -I on the next run"
+                    latest_snap="${src_snaps[1]}" ;;
+                *)  log 1 "First copy from the newest snapshot: the second-oldest, @${src_snaps[1]}, is not a weekly, monthly or yearly one" ;;
+            esac
+        fi
         # REV-20261112-197 round 4 (F1d): a successful quiesce window made this run's
         # snapshot, always named ${SNAP_MESSAGE}${RUN_SUFFIX}. Copy exactly that one.
         # The newest of the family may belong to another job that ran meanwhile, and
@@ -2237,8 +2380,21 @@ process_dataset() {
                 release_inflight "$tgt_dataset" "$src_dataset" "$remote_user" "$remote_host" || return 1
                 return 0
             else
-                log 1 "Snapshot exists but timestamps differ - forcing full pull"
-                local common_snapshot="null"
+                if [ "$USE_EXISTING_SNAPSHOT" -eq 1 ] && [ $RECURSIVE -ne 1 ]; then
+                    # #S1 round 3: the newest source name is on the target under another GUID
+                    # (a rotated name). Under -e that is an old copy to rename, not a reason
+                    # for a full pull: find the base as usual; s1_rename_collisions decides.
+                    log 1 "'${tgt_dataset}@${latest_snap}' is another snapshot under the newest source name -- looking for the common base"
+                    local common_snapshot
+                    common_snapshot=$(find_common_snapshot "$src_dataset" "$tgt_dataset" "$remote_user" "$remote_host") || {
+                        log 0 "The snapshots of '$src_dataset' and '$tgt_dataset' could not be compared -- NO transfer for this dataset (a failure, not a first copy)."
+                        abort_held_snapshot "$snapshot" "$tgt_dataset" "$remote_user" "$remote_host"
+                        return 1
+                    }
+                else
+                    log 1 "Snapshot exists but timestamps differ - forcing full pull"
+                    local common_snapshot="null"
+                fi
             fi
         else
             local common_snapshot
@@ -2535,6 +2691,30 @@ process_dataset() {
 
     log 4 "RAW REMOTE ZFS SEND COMMAND: $send_cmd"
     log 4 "RAW LOCAL ZFS RECV COMMAND: $recv_cmd"
+
+    # #S1 round 3: the stream is final here (base, -I/-i after -T auto, bookmark bridge);
+    # rename the old target snapshots whose names it will carry. See s1_rename_collisions.
+    if [ "$USE_EXISTING_SNAPSHOT" -eq 1 ] && [ $FORCE_FULL_SEND -ne 1 ] && [ $RECURSIVE -ne 1 ] \
+       && [ ${#tgt_snaps[@]} -gt 0 ]; then
+        local _s1_b="" _s1_f=""
+        if [[ "$common_snapshot" != "null" ]]; then
+            _s1_b=$(get_snapshot_guid "$src_dataset" "$common_snapshot" "$remote_user" "$remote_host") || _s1_b=""
+            _s1_f="after:$_s1_b"; [ $SKIP_INTERMEDIATES -eq 1 ] && _s1_f="="
+        elif [ -n "$bookmark_base" ]; then
+            _s1_b=${tgt_head_guid:-}; _s1_f="="
+            if [ $SKIP_INTERMEDIATES -eq 0 ]; then
+                local _s1_br
+                _s1_br=$(bookmark_bridge_snap "$src_dataset" "$bookmark_base" "$latest_snap" "$remote_user" "$remote_host") || _s1_br=""
+                [ -n "$_s1_br" ] && _s1_f="from:$_s1_br"
+            fi
+        fi
+        if [ -n "$_s1_f" ]; then
+            s1_rename_collisions "$src_dataset" "$tgt_dataset" "$remote_user" "$remote_host" "$_s1_b" "$_s1_f" "$latest_snap" || {
+                abort_held_snapshot "$snapshot" "$tgt_dataset" "$remote_user" "$remote_host"; return 1; }
+            tgt_snaps=($(get_sorted_snapshots "$tgt_dataset")) || {
+                abort_held_snapshot "$snapshot" "$tgt_dataset" "$remote_user" "$remote_host"; return 1; }
+        fi
+    fi
 
     # THE FIRST COPY OF A MIRROR STARTS AT THE NEWEST SNAPSHOT (#46/#47, 2026-11-27).
     #
@@ -2895,6 +3075,13 @@ translate_long_options() {
                 shift ;;
             --recursive)
                 echo "Error: --recursive needs a mode: --recursive=atomic|flat|no" >&2; exit 1 ;;
+            --first-copy=*)
+                FIRST_COPY="${a#--first-copy=}"
+                case "$FIRST_COPY" in
+                    newest|second-oldest) ;;
+                    *) echo "Error: --first-copy= takes newest or second-oldest (got '$FIRST_COPY')" >&2; exit 1 ;;
+                esac
+                shift ;;
             --source-keep=*)
                 SOURCE_KEEP="${a#--source-keep=}"
                 case "$SOURCE_KEEP" in

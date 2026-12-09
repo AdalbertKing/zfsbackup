@@ -339,12 +339,18 @@ Pełne flagi: `zfs-backup.sh --help`. Czasowniki bez `--yes` tylko planują.
 
 Opcje `add-replica` warte znania: `--passive` (bez własnych snapshotów, niesie istniejące;
 `--exclude-family=A,B` pomija rodziny takie jak `__replicate_`), `--keep=N` (nośnik trzyma własnych N
-najnowszych snapshotów), `--vacuum='rodzina:N ...'` z `--passive` (odkurzacz: bez lustra, to, co źródło skasuje, zostaje na nośniku, który trzyma N najnowszych z każdej podanej rodziny; rodzin spoza listy nie kasuje, chyba że ich nazwa zaczyna się od podanej -- wtedy liczą się z nią; w GUI trzy warianty -- 10 dobowych, 8 tygodniowych i 12, 36 albo 60 miesięcznych, godzinowe i roczne niekopiowane (`--exclude-family`), domyślnie codziennie 4:00; inne liczby tylko tutaj; bieg musi iść częściej niż najkrótsze okno retencji źródła), `--media-guid=GUID` (dyski repliki według GUID puli, powtarzaj dla rotacji),
+najnowszych snapshotów), `--vacuum='rodzina:N ...'` z `--passive` (odkurzacz: bez lustra, to, co źródło skasuje, zostaje na nośniku, który trzyma N najnowszych z każdej podanej rodziny; rodzin spoza listy nie kasuje, chyba że ich nazwa zaczyna się od podanej -- wtedy liczą się z nią; stare kopie, których nazwę źródło użyło ponownie, dostają nazwę `prev_<nazwa>_<GUID>` i odkurzacz trzyma 7 takich na dataset (`prev_:N` zmienia liczbę), a kasuje tylko te, które zmiana nazwy oznaczyła lokalną własnością `zfsbackup:s1-prev` (także na kopii, która przyszła ze znacznikiem, nic nie kasuje); w GUI trzy warianty -- 10 dobowych, 8 tygodniowych i 12, 36 albo 60 miesięcznych, godzinowe i roczne niekopiowane (`--exclude-family`), domyślnie codziennie 4:00; inne liczby tylko tutaj; bieg musi iść częściej niż najkrótsze okno retencji źródła), `--media-guid=GUID` (dyski repliki według GUID puli, powtarzaj dla rotacji),
 `--on-insert=yes` (uruchom też po włożeniu dysku), `--schedule=auto|'30 2 * * *'|on-insert`,
 `--history=all|newest|auto:N` (co niosą **kolejne** biegi: wszystkie migawki pomiędzy -- domyślnie --,
 tylko różnicę do najnowszej, albo wybór silnika; bez znaczenia, gdy ostatnia wspólna migawka już
 zniknęła i zostaje zakładka). Pierwsza kopia repliki zaczyna od najnowszej migawki, więc starszych
-na nośniku nie ma; migawki późniejsze przychodzą z kolejnymi biegami.
+na nośniku nie ma; migawki późniejsze przychodzą z kolejnymi biegami. `--first-copy=second-oldest` (z
+`--passive`; w GUI „Kopia kolektora z pełną historią”) zaczyna ją od drugiej najstarszej migawki każdego
+datasetu, gdy ta jest tygodniowa, miesięczna lub roczna; następny bieg przynosi resztę, pominięta zostaje
+tylko najstarsza. Plan mówi, od kiedy zaczyna się historia na nośniku.
+`migrate-nocopy [--plan]` (root; deploy uruchamia ją przy każdej aktualizacji): relacja lokalna „tylko
+migawki” założona przed 1.0.48 dostaje puste `dst =` i przeliczony cron, więc `[defaults] dst` nie zrobi
+z niej kopii.
 Przebiegi jednej repliki nigdy się nie nakładają: drugi kończy się z rc 75. Pierwsza kopia, która się
 nie zmieści na dysku, jest odrzucana, zanim cokolwiek zostanie zapisane. Zaszyfrowany dataset bez
 załadowanego klucza idzie tylko jako `--raw` (kopia zaszyfrowana); bez `--raw` polecenie odmawia
