@@ -5113,6 +5113,17 @@ def replica_detail_pairs(r, ch, srow=None, stats_failed=False):
     # U130 (wlasciciel 2026-10-29): zrodla repliki w panelu, nie w dolnej zakladce
     for _s in r.get("sources") or ([r["source"]] if r.get("source") else []):
         pairs.append((_(u"Źródło %s cel") % ch.right, u"%s %s %s" % (_s, ch.right, r.get("dst") or "?")))
+    # #D8 (2026-12-10): kopie na nosniku, ktorych zadne zrodlo juz nie zasila (zrodlo usuniete z
+    # repliki albo dataset zniknal ze zrodla). Nic ich nie odswieza ani nie usuwa -- pakiet tylko
+    # je pokazuje; usuwa je admin recznie (wlasciciel 2026-12-10: 1.0.57 bez --yes).
+    for _o in r.get("orphans") or []:
+        _nt = _o.get("newest") or 0
+        pairs.append((_(u"Bez źródła"), u"%s   %s, %s" % (
+            _o.get("name") or "?", human_bytes(_o.get("used") or 0),
+            (_(u"ostatnia migawka %s") % time.strftime(DT_FMT, time.localtime(_nt))) if _nt else _(u"bez migawek"))))
+    if r.get("orphans"):
+        _rd = r.get("orphans_read") or ""
+        pairs.append((u"", _(u"odczyt nośnika: teraz") if _rd == "now" else _(u"odczyt nośnika: %s (ostatnie odłączenie)") % dshow(_rd)))
     pairs += [(_(u"Rekurencyjnie"), _(u"tak") if r.get("recursive") == "yes" else _(u"nie")),
               (_(u"Historia"), (_(u"odkurzacz: %s") % vacuum_words(r["vacuum"])) if (r.get("vacuum") or "").strip()
                else _(u"wszystkie migawki") if (r.get("history") or "all") == "all" else r.get("history")),
@@ -7743,7 +7754,7 @@ class UI(object):
         rp = (self.data.replicas or {}).get("replicas", [])[c]
         return {"kind": "panel", "name": _(u"nośnik %s") % rp.get("name"),
                 "pairs": replica_detail_pairs(rp, ch, replica_stats_row(self.data, rp.get("name")), self.data.failed("stats")),
-                "replica": rp.get("name")}
+                "replica": rp.get("name"), "orphans": len(rp.get("orphans") or [])}
 
 
 def relation_window_lines_dispatch(ui, obj, width):

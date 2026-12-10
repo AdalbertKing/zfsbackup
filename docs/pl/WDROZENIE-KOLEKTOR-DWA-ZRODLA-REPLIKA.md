@@ -398,6 +398,11 @@ jest twardy: cron przyjmuje polecenie do **1000 bajtów**.
 ./zfs-backup.sh list-replicas     # 'available' = podłączony, nie zaimportowany
 ```
 
+Przy dwóch dyskach w rotacji log biegu mówi, który dysk dostał kopię. Po imporcie jest linia
+`medium in '<pula>': guid <guid>, disk <model> <numer seryjny> (/dev/…)`. Przed eksportem ten
+sam opis pojawia się jako `exporting the medium in '<pula>': …`. Plik albo urządzenie loop nie
+mają modelu ani numeru seryjnego; wtedy linia podaje tylko GUID i ścieżkę.
+
 Po podłączeniu dysku B (inny GUID, ta sama nazwa puli) pierwszy bieg go **wciągnie**,
 bo bramka porówna GUID z zapisem i stwierdzi, że to inny nośnik. Zapis trzyma
 jedną linię na źródło:
@@ -455,6 +460,29 @@ po stronie zdalnej), **nigdy 0**, żeby brak pomiaru nie czytał się jako bezcz
 łącze. Obserwator próbkuje **co 2 sekundy**, więc transfer krótszy niż tick
 zostawia zera. Rekordy są sprzątane przy każdym biegu silnika — po 7 dniach, z
 pominięciem tych w stanie `running`.
+
+**Kopie, których żadne źródło już nie zasila (#D8).** Replika kopiuje `<źródło>` do
+`<dst>/<źródło>`. Gdy źródło wypadnie z repliki (zmiana listy źródeł w GUI albo
+`add-replica`) albo dataset zniknie ze źródła, jego kopia zostaje na nośniku i żaden
+bieg jej nie odświeża ani nie usuwa. Pakiet ją pokazuje:
+
+- plan zmiany repliki (przy tym samym celu) mówi przy każdym usuwanym źródle, że jego kopia
+  zostaje i ile zajmuje;
+- `list-replicas` (i panel repliki na F6, wiersze „Bez źródła”) wymienia takie kopie
+  z rozmiarem i datą ostatniej migawki; raport dzienny podaje je w „STAN BIEZACY”;
+- nośnik wymienny da się przeczytać na żywo tylko, gdy jest podłączony, więc bramka zapisuje jego
+  zawartość przy każdym odłączeniu z eksportem (`<label>.tree` w katalogu stanu bramki), a lista
+  mówi, z którego odczytu pochodzi.
+
+Pakiet ich nie usuwa. Usuwa je operator, ręcznie, po sprawdzeniu:
+
+```bash
+./zfs-backup.sh replica-orphans usb1          # lista, nic nie zmienia
+zfs destroy -r <pula>/<kopia>                 # ręcznie, gdy kopia jest zbędna
+```
+
+Przed usunięciem sprawdź kopię: może tam leżeć cel innej repliki, odtworzone dane albo
+migawka Proxmoxa. Nośnik wymienny podłącz najpierw (`prepare-media` / bramka).
 
 ## 9. Scenariusz B: łańcuch pasywny, trzy hosty
 

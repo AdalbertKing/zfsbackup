@@ -630,20 +630,39 @@ LIVE_SCHED=""
 # -- no dataset on it -- so the report knew neither its sources nor its medium and printed "-"
 # where the copy had moved 1.2G. Its sources and medium come from the inventory, read once.
 REP_PLACES=""
+# #D8 (2026-12-10): copies on a replica's medium that no source feeds any more (a source
+# removed from the replica, a dataset gone from the source). Said in STAN BIEZACY, one line
+# each, from the same inventory read; nothing in the package removes them (admin, by hand).
+REP_ORPH_BODY=""
 _rzb="${ZFS_DIGEST_ZB:-}"
 [ -n "$_rzb" ] || _rzb=$(command -v zfs-backup 2>/dev/null)
 [ -n "$_rzb" ] || { [ -x /usr/local/bin/zfs-backup ] && _rzb=/usr/local/bin/zfs-backup; }
 if [ -n "$_rzb" ] && [ "$_rzb" != none ] && command -v python3 >/dev/null 2>&1; then
-    REP_PLACES=$(timeout --foreground 60 "$_rzb" list-replicas --json 2>/dev/null | python3 -c '
-import json, sys
+    _REP_ALL=$(timeout --foreground 60 "$_rzb" list-replicas --json 2>/dev/null | python3 -c '
+import json, sys, time
 try:
     d = json.load(sys.stdin)
 except ValueError:
     sys.exit(0)
+def hb(n):
+    n = float(n or 0)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return ("%d%s" % (n, u)) if u == "B" else ("%.1f%s" % (n, u))
+        n /= 1024
 for r in d.get("replicas", []):
     src = ",".join(s for s in (r.get("sources") or [r.get("source") or ""]) if s)
     if r.get("name") and src and r.get("dst"):
-        print("%s\t%s\t%s" % (r["name"], src, r["dst"]))' 2>/dev/null)
+        print("R\t%s\t%s\t%s" % (r["name"], src, r["dst"]))
+    rd = r.get("orphans_read") or ""
+    for o in r.get("orphans") or []:
+        t = int(o.get("newest") or 0)
+        print("O\t  replika %s: kopia bez zrodla %s, %s, ostatnia migawka %s (odczyt nosnika: %s; sprawdz i usun recznie, jesli zbedna)" % (
+            r.get("name"), o.get("name"), hb(o.get("used")),
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "brak",
+            "teraz" if rd == "now" else rd))' 2>/dev/null)
+    REP_PLACES=$(printf '%s\n' "$_REP_ALL" | sed -n 's/^R\t//p')
+    REP_ORPH_BODY=$(printf '%s\n' "$_REP_ALL" | sed -n 's/^O\t//p')
 fi
 for _u in root $(ls /home 2>/dev/null); do
     _cr=$(crontab -u "$_u" -l 2>/dev/null)
@@ -1220,6 +1239,7 @@ jobs_body() {
     # do not share its columns. The first cut let them fall under the header,
     # which read as though ONLINE were a job.
     [ -n "$POOL_BODY" ] && printf '%s\n' "$POOL_BODY"
+    [ -n "$REP_ORPH_BODY" ] && printf '%s\n\n' "$REP_ORPH_BODY"
     # THE PERIOD BELONGS TO THE COLUMNS, so it is stated immediately above
     # them. It used to sit under the verdict, past the whole table: the reader
     # met "razem / sredni / najdl." with no idea what they were counted over,
@@ -1711,7 +1731,9 @@ STAMP = re.compile(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\S*\s+(-\s+)?")
 FAIL_LINE = re.compile(r"Refusing|ERROR|FATAL|[Ee]rror:|cannot |No matching family")
 # #102 (owner 2026-12-04): the media gate exports the disk after a failed copy too, and its
 # "exported ... can be unplugged" is then the run's last line -- a report, never the cause.
-BENIGN = re.compile(r"^exported '[^']*' -- the disk can be unplugged\.$")
+# #R1 (2026-12-10): the gate's "medium in '<pool>': guid ..." after the import and
+# "exporting the medium in '<pool>': guid ..." before the export name the disk -- reports too.
+BENIGN = re.compile(r"^(exported '[^']*' -- the disk can be unplugged\.|(exporting the )?medium in '[^']*': guid .*)$")
 def log_causes(keys):
     found, past = {}, {}
     files = [f for f in (E.get("DG_LOGS") or "").split() if os.path.isfile(f)]

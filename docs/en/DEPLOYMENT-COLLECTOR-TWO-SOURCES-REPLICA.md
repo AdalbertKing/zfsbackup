@@ -404,6 +404,11 @@ hard: cron accepts a command of up to **1000 bytes**.
 ./zfs-backup.sh list-replicas     # 'available' = connected, not imported
 ```
 
+With two disks in rotation, the run log says which one took the copy. After the import it has
+the line `medium in '<pool>': guid <guid>, disk <model> <serial> (/dev/…)`. Before the export it
+has the same description as `exporting the medium in '<pool>': …`. A file or loop device has no
+model or serial; the line then gives only the GUID and the path.
+
 After disk B is connected (a different GUID, the same pool name), the first run
 **pulls it in**, because the gate compares the GUID with the record and finds it is
 a different medium. The record keeps one line per source:
@@ -463,6 +468,29 @@ mbuffer sits on the remote side), **never 0**, so that a missing measurement is 
 read as an idle link. The observer samples **every 2 seconds**, so a transfer
 shorter than a tick leaves zeros. Records are pruned on every engine run — after 7
 days, skipping those in the `running` state.
+
+**Copies no source feeds any more (#D8).** A replica copies `<source>` to
+`<dst>/<source>`. When a source leaves the replica (the source list changed in the GUI or
+with `add-replica`) or a dataset leaves the source, its copy stays on the medium and no run
+refreshes or removes it. The package shows it:
+
+- the plan of a replica edit that keeps the target says, for each source it drops, that its
+  copy stays and how much space it takes;
+- `list-replicas` (and the replica panel on F6, "Bez źródła" rows) names such copies with
+  their size and newest snapshot; the daily report lists them under "STAN BIEZACY";
+- a removable medium can be read live only while it is connected, so the gate records what it
+  holds at every detach that exports it (`<label>.tree` in the gate's state directory), and the list says
+  which reading it comes from.
+
+The package does not remove them. The operator does, by hand, after checking:
+
+```bash
+./zfs-backup.sh replica-orphans usb1          # the list, changes nothing
+zfs destroy -r <pool>/<copy>                  # by hand, when the copy is not needed
+```
+
+Check the copy before removing it: another replica's target, restored data or a Proxmox
+snapshot may live there. Attach a removable medium first (`prepare-media` / the gate).
 
 ## 9. Scenario B: passive chain, three hosts
 
