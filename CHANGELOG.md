@@ -6,6 +6,17 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.56] — 2026-12-10
+
+### A relationship record keeps one line per field (REV-20261210-B04)
+
+- **Records no longer grow with every activation** (#231). Most writers appended the changed
+  fields to the old record, so a relationship record repeated `STATE`, `ACTIVATED_AT`,
+  `MANAGED_DATASETS` and others once per activation (135 lines after 13 activations on one
+  host). Every write now keeps only the last line of each field, which is the value every reader
+  already took; a record is compacted the next time it is written. No value changes. A record
+  with a line the reader refuses is written as it is, and still refused.
+
 ## [1.0.55] — 2026-12-10
 
 ### A failed self-update apply is retried; a clearer activate-client --plan refusal (REV-20261210-B02)

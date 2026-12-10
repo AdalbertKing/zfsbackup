@@ -339,10 +339,52 @@ record_access_is() {   # <path> <uid or ""> -> 0/1
     fi
 }
 
+# #231 (2026-12-10): one line per field. Most writers build the new version as
+# `cat "$cpath"` plus the changed fields, so every activation appended another
+# STATE/ACTIVATED_AT/MANAGED_*/... (a site-A record: 135 lines after 13 activations).
+# Every reader takes the LAST assignment (record_get, record_load; deploy.sh and
+# clean-relationships.sh use tail -1), so keeping only the last line of each field
+# changes no value. Comments and blank lines stay where they are; a field keeps the
+# position of its last assignment.
+#
+# REV-20261210-B04 round 2 (Reviewer):
+# - F3: a record with a line the reader refuses (a malformed value, a name this package
+#   does not write, a line that is neither a field nor a comment) is NOT compacted:
+#   dropping a malformed earlier duplicate would turn a refused record into an accepted
+#   one. It is published as written, and refused as before.
+# - F1: the compacted version is written to its own temporary and replaces the
+#   candidate by a rename only when it holds exactly the expected number of lines; a
+#   short or failed write leaves the candidate whole. Only ever called on a candidate
+#   (record_publish), never on a live record.
+record_compact() {   # <candidate> -> 0 compacted, 1 left exactly as it was
+    local _rc_f="$1" _rc_t _rc_l _rc_k _rc_n=0
+    local -A _rc_keys=()
+    while IFS= read -r _rc_l || [ -n "$_rc_l" ]; do
+        case "$_rc_l" in
+            [A-Z]*=*)
+                _rc_k="${_rc_l%%=*}"
+                record_field_name_ok "$_rc_k" && record_unquote "${_rc_l#*=}" || return 1
+                [ -n "${_rc_keys[$_rc_k]+x}" ] || { _rc_keys[$_rc_k]=1; _rc_n=$((_rc_n + 1)); } ;;
+            *)
+                _rc_k="${_rc_l#"${_rc_l%%[![:space:]]*}"}"
+                case "$_rc_k" in ''|'#'*) _rc_n=$((_rc_n + 1)) ;; *) return 1 ;; esac ;;
+        esac
+    done < "$_rc_f"
+    _rc_t=$(record_tmp "$_rc_f.compact") || return 1
+    awk 'NR == FNR { if ($0 ~ /^[A-Z][A-Za-z0-9_]*=/) { k = $0; sub(/=.*/, "", k); last[k] = FNR }; next }
+         { if ($0 ~ /^[A-Z][A-Za-z0-9_]*=/) { k = $0; sub(/=.*/, "", k); if (last[k] != FNR) next }; print }' \
+        "$_rc_f" "$_rc_f" > "$_rc_t" \
+        && [ "$(wc -l < "$_rc_t")" -eq "$_rc_n" ] \
+        && mv -f "$_rc_t" "$_rc_f" \
+        || { rm -f "$_rc_t"; return 1; }
+}
+
 # A new record version: protected while it is still the temporary file, then moved
 # into place (a rename keeps the inode, so the ACL travels with it). A temporary
-# that cannot be proved root-only is removed, never published.
+# that cannot be proved root-only is removed, never published. It is compacted first
+# (#231); a candidate record_compact leaves as it was is published as written.
 record_publish() {   # <tmp> <record> -> 0, or 1 (tmp removed)
+    record_compact "$1" || :
     record_protect "$1" || { rm -f "$1"; return 1; }
     mv -f "$1" "$2" || { rm -f "$1"; return 1; }
 }
