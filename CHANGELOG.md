@@ -6,6 +6,35 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.54] — 2026-12-10
+
+### ssh failures named as such, spread remote monitors (REV-20261209-B04)
+
+- **A peer that cannot be reached, or shows a wrong host key, is reported as a connection failure.**
+  The loopback check (machine-id) ran first and reported a failed read of the id, with no word of
+  the connection. Now it says "CONNECTION-level failure" and quotes ssh's own reason (#220, #222).
+- **The age monitors of one remote peer no longer start in the same second.** 15 of them hit the
+  source's sshd at once, it throttled (MaxStartups) and some ended as UNKNOWN "could not reach".
+  A remote `*/15` monitor now takes the next minute of its window per peer: `*/15`, `1-59/15`,
+  `2-59/15`... The cadence is the same (#224).
+- **A relationship with an excluded child, installed before 2026-12-05, can be re-activated again.**
+  The generator now writes `-X "^pool/ds\$"` where an old crontab has `-X ^pool/ds$`; the install
+  guard took that for a deleted job and refused (#225).
+- test/snapsend: the four resume cases clean up their data; left in place, they filled the suite pool (#221).
+
+### activate-client on a local relationship (REV-20261209-B05)
+
+- `activate-client NAME` on a local relationship (local-backup) stopped with
+  `PEER_HOST: unbound variable`. It now says that the relationship is local and names the commands
+  that change one: edit-relation, set-tiers, add-source/remove-source, edit-config (#226).
+
+### The wizard warns about another package version on the source (REV-20261209-B06)
+
+- **New relation, source check (step 3):** when the package on the source is another version than the collector's,
+  the window says so, shows both commits and the command that updates the source
+  (`update-control.sh --self-update`). Next goes on as before; it is a warning, not a block.
+  `check-source --json` gains `package.release_of`, `package.same_as_collector` and `collector` (#95).
+
 ## [1.0.53] — 2026-12-09
 
 ### Faster plans, custom vacuum numbers, installer fixes (lab pass 2026-12-09)
