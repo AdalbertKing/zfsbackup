@@ -6,6 +6,46 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.60] — 2026-12-12
+
+### A replica's disk that is not swapped is reported (1.1, owner 2026-12-12)
+
+- New replica setting `rotate_every` (CLI `add-replica --rotate-every=7d`, GUI F6 "Disk swap"): the
+  disk must be swapped at least this often, or the monitor mails "disk not swapped". With several disks
+  a swap is a different disk; with one, taking it out and putting it back. The age monitor alone did
+  not see a disk copied every night and never taken out of the server.
+- `zfs-media-gate.sh status` says "in the slot but not imported" for a disk left in the server after
+  its run (it said "away").
+- An edit of a replica with `first_copy = second-oldest` (GUI: "Collector copy with full history") was
+  refused ("first_copy is not a replica field"); the field is read and kept now.
+- `restore --from-copy` is in the general `--help`.
+
+### Crontabs follow a release (1.1, owner 2026-12-10)
+
+- After every applied release the hourly self-update runs `zfs-backup.sh cron-refresh --yes`: each
+  account's managed cron block is compared with what the release renders from the same config, as
+  that account. The same jobs (every word of the command but the engines' checkout path: datasets and
+  endpoints in order, accounts included) at another time or with a `-X` pattern quoted differently are rewritten by gen-cron --install as that account under the config's commit lock (the config file itself is not replaced; any failure puts the crontab back); any other difference (jobs added,
+  removed or with other arguments) changes nothing and send one alarm mail listing them (once per distinct alarm); an account whose checkout stays behind the release for over a day is an alarm too, and the whole comparison is bounded at 30 minutes (one stopped there is not retried hourly; the next release compares again). Until now an installed block kept
+  the old form until a relation was edited (a lab collector still ran `-X ^.../photos$`, the form
+  before #225's quoting). Configs are never touched. `cron-refresh` without `--yes` only shows it.
+
+### Mail is set up and watched from the GUI: F10 -> Mail (1.1, owner 2026-12-07, #181)
+
+- A Mail window (F10, item "Mail: recipient, sender, relay server, test mail"; CLI `zfs-backup.sh mail`): recipient, sender, the relay server of
+  your mail provider and its account with a password box. Save shows the plan; Run saves the postfix
+  files first, puts them back on any failure, and sends a test mail whose result from the postfix log
+  is shown: delivered, refused with the server's reason and what to change, or waiting. Until now a
+  relay needed `deploy.sh --smtp-relay` on a terminal.
+- A red "MAIL IS NOT GETTING OUT (F10)" (Polish: "POCZTA NIE WYCHODZI") on the GUI's top bar when a mail was refused since the last one
+  that got out (24 h) or waits in the queue over an hour (`zfs-backup.sh mail health`). A queue that
+  cannot be read, or a host where neither postfix's journal nor the mail log can be read, is
+  "cannot tell" (rc 3), never "fine".
+- A change of recipient and relay is one step: the password, postfix and the relay's port are
+  checked before anything is written, the recipient is written last, and any failure puts the
+  postfix files back, so a refused relay never leaves alerts going to a new address.
+- `deploy.sh`'s mail checks and `--smtp-relay` moved to `lib-mail.sh`, shared with the window;
+  unchanged for `deploy.sh`. A relay switched off (`relay=-`) also puts TLS back to opportunistic.
 
 ## [1.0.59] — 2026-12-12
 

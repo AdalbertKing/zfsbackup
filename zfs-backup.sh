@@ -160,6 +160,11 @@ source "$LIBSCOPE"
 [ -r "$LIBPROFILE" ] || { echo "cannot read $LIBPROFILE -- the checkout is incomplete" >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$LIBPROFILE"
+# The mail route and its checks (F10 Poczta, REV-20261212-B12): the same code as
+# deploy.sh --smtp-relay, so the window and the installer cannot disagree.
+[ -r "$SCRIPT_DIR/lib-mail.sh" ] || { echo "cannot read $SCRIPT_DIR/lib-mail.sh -- the checkout is incomplete" >&2; exit 1; }
+# shellcheck disable=SC1090
+source "$SCRIPT_DIR/lib-mail.sh"
 
 # PEER_STATE_DIR/PEER_KEY_DIR and the pairing-state path helpers come from
 # lib-pairing.sh (through lib-backup-common.sh), the same definition deploy.sh
@@ -373,6 +378,11 @@ Usage:
                                     under the target that the copy does not have (left
                                     alone). Pauses the relationship for the read; changes
                                     nothing. The GUI shows it before "Run".
+  zfs-backup.sh restore --from-copy=COPY[,COPY] --onto=DATASET[,DATASET] [--snapshot=S]
+                        [--with-history] [--overwrite] [--yes]
+                                    restore from a copy on a pool of this host (e.g. a
+                                    replica disk, attached with media-attach) when the
+                                    relation records are gone; see RESTORE-FROM-REPLICA.md.
   zfs-backup.sh restore --dataset=D --snapshot=S [--yes]
                                     SAFE restore into the derived restore namespace. The
                                     original path is never the target.
@@ -444,6 +454,10 @@ as before); the GUI sends --replace with its whole form:
                                     derived from the schedule (daily 2d/4d, weekly
                                     9d/14d, monthly 35d/45d); an on-insert replica
                                     is watched only when these are given.
+                                    [--rotate-every=7d|no] (removable) -- swap the disk
+                                    at least this often (h, d or w), or the monitor
+                                    mails "disk not swapped": with several disks, a
+                                    different one; with one, taken out and put back.
                                     Plans by default; --install swaps the config and
                                     the crontab together. --removable (the default)
                                     brackets the run in zpool import/export, so a
@@ -456,6 +470,16 @@ as before); the GUI sends --replace with its whole form:
                                     What the disk holds under ROOT (snapshot count, newest)
                                     and one dataset's snapshots as `zfs list -t snapshot -d1`
                                     (name, used, refer, written, creation). Read-only (F4 Kopie).
+  zfs-backup.sh cron-refresh [--yes]
+                                    Root. Every account's managed cron block against what
+                                    this release renders from its own config. The same
+                                    jobs (relation, tier, kind, datasets) at other times
+                                    or in another spelling: shown, and with --yes
+                                    rewritten. Jobs added or removed: an alarm, nothing
+                                    installed -- the admin decides (activate, edit).
+                                    The hourly self-update runs it with --yes after a
+                                    new release. rc 0 all current, 1 an alarm, 2 an
+                                    account's checkout is not at this release yet, 3 both.
   zfs-backup.sh list-replicas [--json]
                                     Inventory plus live medium state: here (imported),
                                     available (in the slot, not imported), away (in a
@@ -3591,10 +3615,13 @@ job_identity() {   # cron job lines on stdin -> identity-stripped lines on stdou
         -e 's#^([0-9*][^ ]* [^ ]+ [^ ]+ [^ ]+ [^ ]+) echo "\$\(date -Is\) ZFS-JOB BEGIN [^"]*" >>[^;]*; #\1 #' \
         -e 's#e=\$\(mktemp 2>/dev/null\) \|\| e=[^;]*;#e=$(mktemp);#' \
         -e 's#; echo "\$\(date -Is\) ZFS-JOB END [^"]*" >>[^;]*;#;#' \
-        -e 's#/[^ ;)"]*/(snapsend|snapget|delsnaps|check-snap-age|notify-fail|notify-warn|alert-digest)\.sh#\1.sh#g' \
-        -e 's#/[^ ;)"]*/cron\.log#cron.log#g' \
+        -e 's#(^|[ =>"'"'"'(;|&])/[^ ;)"]*/(snapsend|snapget|delsnaps|check-snap-age|notify-fail|notify-warn|alert-digest)\.sh#\1\2.sh#g' \
+        -e 's#(^|[ =>"'"'"'(;|&])/[^ ;)"]*/cron\.log#\1cron.log#g' \
         -e 's# -([Xx]) "([A-Za-z0-9._/@:=,+^-]*)\\\$"# -\1 \2$#g' \
         -e 's# -([Xx]) "([A-Za-z0-9._/@:=,+^-]*)"# -\1 \2#g'
+    # The two path lines strip only a path that STARTS a word (after a space, =, >, a quote, (, ;,
+    # | or &): unanchored, a dataset `tank/a/cron.log` became `tankcron.log`, the same as
+    # `tank/b/cron.log` (REV-20261212-B13 round 2, the adversarial pass).
     # #225 (lab .96, 2026-12-09): since 73f29000 (B56 r3, 2026-12-05) gen-cron quotes a word
     # sh would read otherwise -- `-X "^hdd/data/photos\$"`; a block installed before it holds
     # `-X ^hdd/data/photos$`. The same word reaches the engine, yet every re-activation of
@@ -3629,9 +3656,12 @@ job_key() {   # identity-stripped job lines on stdin -> "label|script|datasets",
         rest = substr($0, i + 4)
         scr = rest; sub(/ .*/, "", scr); sub(/.*\//, "", scr)
         n = 0
-        while (match(rest, /"[^"]*\/[^"]*"/)) {
-            a[++n] = substr(rest, RSTART + 1, RLENGTH - 2); rest = substr(rest, RSTART + RLENGTH)
-            sub(/^[^@:\/]*@/, "", a[n])
+        # Every quoted word in order, then those with a "/" (B13: matching /"[^"]*\/[^"]*"/
+        # directly paired the closing quote of `-m "automated_daily_"` with the next opening
+        # one, so the flags between became a "dataset" and the source dataset fell out).
+        while (match(rest, /"[^"]*"/)) {
+            w = substr(rest, RSTART + 1, RLENGTH - 2); rest = substr(rest, RSTART + RLENGTH)
+            if (index(w, "/")) { a[++n] = w; sub(/^[^@:\/]*@/, "", a[n]) }
         }
         for (x = 1; x <= n; x++) for (y = x + 1; y <= n; y++) if (a[y] < a[x]) { t = a[x]; a[x] = a[y]; a[y] = t }
         ds = ""; for (x = 1; x <= n; x++) ds = ds (x > 1 ? "," : "") a[x]
@@ -7436,7 +7466,7 @@ floor_rank() {   # <keep value> -> comparable integer on stdout
 # other people's sections and comments somebody wrote by hand.
 replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> <recursive 0|1> <media> <notify> <history> [warn] [crit] [passive 0|1]
     local file="$1" name="$2" source="$3" dst="$4" sched="$5" pref="$6" rec="$7" media="$8" notify="$9"
-    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}" monoff="${20:-}" fcopy="${21:-}"
+    local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}" monoff="${20:-}" fcopy="${21:-}" rotate="${22:-}"
     local tmp; tmp=$(mktemp) || return 1
     # REV-20261202-B04 round 3: the header as gen-cron reads it ('#' ends the line,
     # trimmed, kind and name trimmed around ':') -- "[replica: x]" or a CR at the end
@@ -7480,6 +7510,7 @@ replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> 
         [ -n "$vacuum" ] && printf '\tvacuum    = %s\n' "$vacuum"
         # 'newest' is gen-cron's default; only the other choice is written.
         [ "$fcopy" = second-oldest ] && printf '\tfirst_copy = second-oldest\n'
+        [ -n "$rotate" ] && printf '\trotate_every = %s\n' "$rotate"
         [ "$rraw" = 1 ] && printf '\traw       = yes\n'
         :
     } >> "$tmp" || { rm -f "$tmp"; return 1; }
@@ -9279,6 +9310,7 @@ replica_carry_installed() {
             keep)         _rcg --keep || { keep="$_rcv"; _rcn="$_rcn keep"; } ;;
             vacuum)       _rcg --vacuum || { vacuum="$_rcv"; _rcn="$_rcn vacuum"; } ;;
             first_copy)   _rcg --first-copy || { first_copy="$_rcv"; _rcn="$_rcn first_copy"; } ;;
+            rotate_every) _rcg --rotate-every || { rotate="$_rcv"; _rcn="$_rcn rotate_every"; } ;;
             flags)        replica_carry_flags "$_rcv" || exit 1; _rcn="$_rcn flags" ;;
             on_insert)    _rcoi="$_rcv" ;;
             media_guids)  _rcmg="$_rcv" ;;
@@ -9308,6 +9340,11 @@ replica_carry_installed() {
         if [ "$media" = removable ] || [ "$_rcmedia" = 1 ]; then IFS=',' read -ra mguids <<< "$_rcmg"; _rcn="$_rcn media_guids"
         else _rcd="$_rcd media_guids"; fi
     fi
+    # rotate_every is tied to the removable medium the same way (fresh-context 6): carried into a
+    # fixed one, gen-cron would refuse the section.
+    if [ -n "${rotate:-}" ] && ! _rcg --rotate-every && [ "$media" != removable ] && [ "$_rcmedia" != 1 ]; then
+        rotate=""; _rcd="$_rcd rotate_every"
+    fi
     if [ "$_rcmode" = 0 ] && [ -n "$keep" ] && ! _rcg --keep && [ "$passive" = 1 ]; then keep=""; _rcd="$_rcd keep"; fi
     if [ -n "$vacuum" ] && ! _rcg --vacuum && { [ "$_rcmode" = 0 ] || _rcg --history; }; then
         if [ "$passive" != 1 ]; then vacuum=""; _rcd="$_rcd vacuum"
@@ -9328,7 +9365,7 @@ replica_carry_installed() {
 # replica (gen-cron.sh:1653 and :1764 refuse both), then a lone TAB when the section
 # exists. Nothing at all = no such section.
 replica_section_read() {   # <file> <name> -> stdout
-    awk -v want="replica:$2" -v allow=" source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum " '
+    awk -v want="replica:$2" -v allow=" source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum first_copy rotate_every " '
         function trim(x) { sub(/^[ \t\r\f\v]+/, "", x); sub(/[ \t\r\f\v]+$/, "", x); return x }
         { line = $0; sub(/#.*/, "", line); t = trim(line); if (t == "") next }
         t ~ /^\[.+\]$/ {
@@ -9424,9 +9461,9 @@ replica_effective() {   # <pairs> -> stdout
         [ -n "$_k" ] && [ "${_k#!}" = "$_k" ] && _E[$_k]="$_v"
     done <<< "$1"
     _rebool() { local _l; _l=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); case "$_l" in ''|no) echo no ;; yes) echo yes ;; *) printf '%s' "$1" ;; esac; }
-    for _f in source dst schedule prefix notify media media_guids monitor_warn monitor_crit keep vacuum; do
+    for _f in source dst schedule prefix notify media media_guids monitor_warn monitor_crit keep vacuum first_copy rotate_every; do
         printf '%s\t%s\n' "$_f" "${_E[$_f]:-}"
-    done
+    done | sed 's/^first_copy\tnewest$/first_copy\t/'   # newest = the default, never written (fresh-context 5)
     printf 'passive\t%s\n' "$(_rebool "${_E[passive]:-}")"
     printf 'recursive\t%s\n' "$(_rebool "${_E[recursive]:-}")"
     if [ "${_E[schedule]:-}" = on-insert ]; then printf 'on_insert\tyes\n'
@@ -9451,7 +9488,7 @@ replica_lossless_gate() {   # <old pairs> <new pairs>  (cmd_add_replica's scope:
     case "$_given" in *" --schedule "*) _skip="$_skip schedule "; [ "$sched" = on-insert ] && _skip="$_skip on_insert " ;; esac
     case "$_given" in *" --passive "*|*" --prefix "*) _skip="$_skip passive prefix keep vacuum flags.E " ;; esac
     case "$_given" in *" --notify "*)  _skip="$_skip notify " ;; esac
-    case "$_given" in *" --fixed "*|*" --removable "*) _skip="$_skip media media_guids " ;; esac
+    case "$_given" in *" --fixed "*|*" --removable "*) _skip="$_skip media media_guids rotate_every " ;; esac
     case "$_given" in *" --recursive "*) _skip="$_skip recursive " ;; esac
     case "$_given" in *" --exclude-child "*) _skip="$_skip flags.X " ;; esac
     case "$_given" in *" --exclude-family "*) _skip="$_skip flags.E " ;; esac
@@ -9463,6 +9500,8 @@ replica_lossless_gate() {   # <old pairs> <new pairs>  (cmd_add_replica's scope:
     case "$_given" in *" --on-insert "*) _skip="$_skip on_insert " ;; esac
     case "$_given" in *" --keep "*)    _skip="$_skip keep " ;; esac
     case "$_given" in *" --vacuum "*)  _skip="$_skip vacuum " ;; esac
+    case "$_given" in *" --first-copy "*) _skip="$_skip first_copy " ;; esac
+    case "$_given" in *" --rotate-every "*) _skip="$_skip rotate_every " ;; esac
     _o=$(replica_effective "$1") || exit 1
     _n=$(replica_effective "$2") || exit 1
     while IFS=$'\t' read -r _f _v; do [ -n "$_f" ] && _O[$_f]="$_v"; done <<< "$_o"
@@ -9496,7 +9535,7 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
         return $?
     fi
     local name="" source="" dst="" sched="" pref="replica_" rec=1 media="removable" notify="" history=""
-    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0 vacuum="" first_copy=""
+    local mon_warn="" mon_crit="" passive=0 _prefset=0 on_insert="" keep="" rraw=0 vacuum="" first_copy="" rotate=""
     local -a xchild=() mguids=()
     local config="" do_install=0 assume_yes=0 a _ans xfam="" xother="" xverbatim="" mon_off=""
     # --source IS REPEATABLE, and also takes a comma list, so a front end can
@@ -9573,6 +9612,14 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
                            case "$first_copy" in
                                newest|second-oldest) ;;
                                *) die "add-replica: --first-copy=$first_copy -- expected 'newest' (the default: the medium's history starts at the first copy) or 'second-oldest' (the source's history except its oldest snapshot)" ;;
+                           esac ;;
+            # rotate_every (owner 2026-12-12): swap the removable disk at least this often, or the
+            # monitor mails "disk not swapped". no = no such check.
+            --rotate-every=*) rotate="${a#*=}"
+                           case "$rotate" in
+                               no) rotate="" ;;
+                               [1-9]*[hdw]) case "${rotate%?}" in *[!0-9]*) die "add-replica: --rotate-every=$rotate -- a number and ONE unit: h, d or w (e.g. 7d), or no" ;; esac ;;
+                               *) die "add-replica: --rotate-every=$rotate -- a number and ONE unit: h, d or w (e.g. 7d), or no" ;;
                            esac ;;
             --config=*)    config="${a#*=}" ;;
             --recursive=*) case "${a#*=}" in yes|1|true) rec=1 ;; no|0|false) rec=0 ;; *) die "add-replica: --recursive takes yes or no" ;; esac ;;
@@ -9862,7 +9909,7 @@ REPEOF
             || { rm -f "$cand"; die "could not create the candidate config"; }
     fi
     replica_section_upsert "$cand" "$name" "$source" "$dst" "$sched" "$pref" "$rec" "$media" "$notify" "$history" "$mon_warn" "$mon_crit" "$passive" "$xflags" \
-        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" "$vacuum" "$mon_off" "$first_copy" \
+        "$(IFS=,; printf '%s' "${mguids[*]}")" "$on_insert" "$keep" "$rraw" "$vacuum" "$mon_off" "$first_copy" "$rotate" \
         || { rm -f "$cand"; die "could not compose the [replica:$name] section"; }
     # THE GATE (REV-20261202-B04 round 3): an edit without --replace changes only
     # what it names. The old section is the one in the pinned copy -- or, when the
@@ -10126,11 +10173,11 @@ cmd_list_replicas() {
     # Parsed with awk rather than sourced: a config is data, never a program.
     local rows; rows=$(awk '
         /^\[replica:/ {
-            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc
+            if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc "|" ro
             name=$0; sub(/^\[replica:/,"",name); sub(/\]$/,"",name)
-            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; vc=""; fc=""; next
+            src=""; dst=""; sched=""; pref=""; media=""; rec="no"; hist=""; mw=""; mc=""; mg=""; oi=""; kp=""; rw=""; vc=""; fc=""; ro=""; next
         }
-        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc; name="" } next }
+        /^\[/ { if (name != "") { print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc "|" ro; name="" } next }
         name != "" {
             line=$0; sub(/^[ \t]+/,"",line)
             k=line; sub(/[ \t]*=.*$/,"",k)
@@ -10150,9 +10197,10 @@ cmd_list_replicas() {
             else if (k=="keep") kp=v
             else if (k=="vacuum") vc=v
             else if (k=="first_copy") fc=v
+            else if (k=="rotate_every") ro=v
             else if (k=="raw" && v ~ /^(yes|1|true)$/) rw="yes"
         }
-        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc }
+        END { if (name != "") print name "|" src "|" dst "|" sched "|" pref "|" media "|" rec "|" (hist==""?"all":hist) "|" mw "|" mc "|" mg "|" oi "|" kp "|" rw "|" vc "|" fc "|" ro }
     ' "$config")
 
     local gate="$SCRIPT_DIR/zfs-media-gate.sh"
@@ -10168,7 +10216,7 @@ cmd_list_replicas() {
     # in the recursive slot: every field after the empty one shifted left.
     # Measured 2026-09-09 on pve9 with a temporary config. `|` cannot occur in a
     # dataset name, a cron schedule or a prefix.
-    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw vc fc; do
+    while IFS='|' read -r name src dst sched pref media rec hist mw mc mg oi kp rw vc fc ro; do
         [ -n "$name" ] || continue
         pool="${dst%%/*}"
         present="unknown"; last=""
@@ -10277,7 +10325,11 @@ JSRC
             # dst -- known without the disk in the slot.
             local _mk="$MEDIA_KEY_DIR/${dst%%/*}.key"; [ -s "$_mk" ] || _mk=""
             # held (#D5): since when the operator holds the medium (media-attach), empty if not.
-            local _held="" _he
+            local _held="" _he _rots="" _rote
+            # rotate_every: since when the disk now in use has been in use (zfs-media-gate.sh
+            # rotation keeps <label>.rotation: <guid> <since> <here|away>), empty if not known.
+            _rote=$(awk 'NR==1{print $2}' "${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/$name.rotation" 2>/dev/null)
+            case "$_rote" in ''|*[!0-9]*) ;; *) _rots=$(date -d "@$_rote" '+%Y-%m-%d %H:%M' 2>/dev/null) ;; esac
             _he=$(awk 'NR==1{print $1}' "${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/$name.held-by-operator" 2>/dev/null)
             case "$_he" in ''|*[!0-9]*) ;; *) _held=$(date -d "@$_he" '+%Y-%m-%d %H:%M' 2>/dev/null) ;; esac
             # #D8: copies on the medium no source of this replica feeds any more.
@@ -10289,8 +10341,8 @@ JSRC
             done <<ORPHEOF
 $_orph
 ORPHEOF
-            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","orphans":[%s],"orphans_read":"%s"}' \
-                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid" "$_held" "$_oarr" "$REPLICA_ORPHANS_READ"
+            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","rotate_every":"%s","rotation_since":"%s","orphans":[%s],"orphans_read":"%s"}' \
+                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid" "$_held" "$ro" "$_rots" "$_oarr" "$REPLICA_ORPHANS_READ"
         else
             # #152 (pve1 2026-12-07): a replica with vacuum keeps its own retention, not "all"
             # of the collector's history; the column says so and the families follow below.
@@ -19548,6 +19600,360 @@ settings_rewrite_host_line() {   # <match> <5-field schedule>
     fi
 }
 
+# ---------------------------------------------------------------------------
+# cron-refresh -- crontabs follow a release (owner 2026-12-10, scope 1.1 point 3; REV-20261212-B13)
+#
+# A release can change what gen-cron renders for an unchanged config (#225: a quoted -X), and
+# nothing re-rendered the installed blocks: they kept the old shape until somebody edited a
+# relation. For every account with a managed block this renders its own config with its own
+# checkout and compares with what is installed:
+#   - the same job lines                      -> current;
+#   - the same jobs (refresh_keys: each command without its schedule, after job_identity),
+#     other lines                             -> shown; --yes installs through the one door
+#     (atomic_replace_and_install, config unchanged) and reads the keys back;
+#   - jobs added or removed                   -> an alarm listing them, nothing installed;
+#   - the account's checkout not at root's    -> pending (rc 2), retried by the self-update.
+# An alarm for the same difference is mailed once (cron-refresh.alarm keeps its checksum).
+# ---------------------------------------------------------------------------
+CRON_REFRESH_STATE="${CRON_REFRESH_STATE:-/var/lib/zfs-snapshot-all/cron-refresh.alarm}"
+refresh_keys() {   # crontab text on stdin -> one key per job line of the managed block, sorted, repeats kept
+    # The key is the whole command without its schedule, after job_identity (witness markers,
+    # checkout paths, a quoted -X read back to its bare word: #225). Not job_key: that one keeps
+    # only slashed words, sorted, account dropped -- right for the S7 overlap guard, too weak to
+    # prove "the same job" before an automatic rewrite (REV-20261212-B13 F1: a root pool, swapped
+    # source/destination, another account). Any other difference in a job's words is an alarm.
+    sed -n '/^# BEGIN zfs-backup-managed/,/^# END zfs-backup-managed/p' \
+        | grep -E '^[0-9*@]' | job_identity \
+        | sed -E 's/^@[^ ]+ +//; t; s/^([^ ]+ +){5}//' | sed 's/^/line|/' | LC_ALL=C sort
+}
+refresh_lines() {   # crontab text on stdin -> the managed block's job lines, exact text, sorted
+    sed -n '/^# BEGIN zfs-backup-managed/,/^# END zfs-backup-managed/p' | grep -E '^[0-9*@]' | LC_ALL=C sort
+}
+refresh_count() {   # crontab text on stdin -> number of job lines in the managed block
+    sed -n '/^# BEGIN zfs-backup-managed/,/^# END zfs-backup-managed/p' | grep -cE '^[0-9*@]'
+}
+# One account. Prints what it found; returns 0 current or rewritten (or would be, without
+# --yes), 1 an alarm (its text appended to the file $4), 2 pending.
+refresh_one() {   # <account> <root head> <yes 0|1> <alarm file>
+    local acct="$1" head="$2" yes="$3" alarms="$4" src u_head home cur rend after kc kr ka nc nr
+    LOCAL_USER="$acct"; [ "$acct" = root ] && LOCAL_USER=""
+    alarm() { printf '%s: %s\n' "$acct" "$*" >> "$alarms"; warn "$acct: $*"; }
+    src=$(cron_source_for_user "$acct") || { alarm "its crontab could not be read, or its managed block names no config"; return 1; }
+    if [ "$acct" != root ]; then
+        home=$(getent passwd "$acct" | cut -d: -f6)
+        u_head=$(runuser -u "$acct" -- git -C "$home/zfs-snapshot-all" rev-parse HEAD 2>/dev/null)
+        [ -n "$u_head" ] || { alarm "the head of its checkout $home/zfs-snapshot-all could not be read"; return 1; }
+        if [ "$u_head" != "$head" ]; then
+            log "$acct: its checkout is at ${u_head:0:8}, root's at ${head:0:8} -- not compared yet (its own hourly pull; the self-update tries again)"
+            return 2
+        fi
+    fi
+    [ -f "$src" ] && [ -r "$src" ] || { alarm "its block was written from $src, which is not a readable file -- nothing installed"; return 1; }
+    if ! ( CRON_CTX_FILE="$src"; CRON_CTX_USER="$LOCAL_USER"; cron_context_assert_file_owner ) >/dev/null 2>&1; then
+        alarm "$src also drives another account's block -- nothing installed"; return 1
+    fi
+    local pin; pin=$(cksum < "$src") || { alarm "$src could not be read -- nothing installed"; return 1; }
+    cur=$(mktemp) || { alarm "mktemp failed"; return 1; }
+    rend=$(mktemp) || { rm -f "$cur"; alarm "mktemp failed"; return 1; }
+    after=$(mktemp) || { rm -f "$cur" "$rend"; alarm "mktemp failed"; return 1; }
+    if ! crontab_for_target > "$cur" 2>/dev/null; then alarm "its crontab could not be read"; rm -f "$cur" "$rend" "$after"; return 1; fi
+    if ! gencron_as_target -c "$src" > "$rend" 2>/dev/null; then
+        alarm "this release cannot render $src (gen-cron.sh -c $src as $acct) -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    nc=$(refresh_count < "$cur"); nr=$(refresh_count < "$rend")
+    if [ "$nr" -eq 0 ] && [ "$nc" -gt 0 ]; then
+        alarm "this release renders no job from $src, $nc are installed -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    # "Current" is the exact text: job_identity treats a quoted and a bare -X, or two checkout
+    # paths of an engine, as one job -- right for "which job", wrong for "is it this release's".
+    if [ "$(refresh_lines < "$cur")" = "$(refresh_lines < "$rend")" ]; then
+        log "$acct: current ($nc job line(s), $src)"; rm -f "$cur" "$rend" "$after"; return 0
+    fi
+    kc=$(refresh_keys < "$cur"); kr=$(refresh_keys < "$rend")
+    # One key per job line, or no automatic rewrite.
+    if [ "$(printf '%s\n' "$kc" | grep -c .)" -ne "$nc" ] || [ "$(printf '%s\n' "$kr" | grep -c .)" -ne "$nr" ]; then
+        alarm "a job line of $src has no identity this check can read -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    local -a diffl; mapfile -t diffl < <(diff <(refresh_lines < "$cur") <(refresh_lines < "$rend") | grep '^[<>]')
+    if [ "$kc" != "$kr" ]; then
+        alarm "this release changes WHICH jobs run (config $src) -- nothing installed; review and install it yourself (zfs-backup.sh activate / edit the relation, or gen-cron.sh -c $src --install as $acct):
+$(diff <(printf '%s\n' "$kc") <(printf '%s\n' "$kr") | sed -n 's/^< /    removed: /p; s/^> /    added:   /p')"
+        rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    log "$acct: the same $nr job(s), ${#diffl[@]} line(s) differ ($src):"
+    printf '    %s\n' "${diffl[@]}"
+    if [ "$yes" -ne 1 ]; then rm -f "$cur" "$rend" "$after"; log "$acct: plan only -- --yes rewrites it"; return 0; fi
+    # The install. Not through atomic_replace_and_install: that door swaps the config file in
+    # (a new inode, mode 0644) and this verb never touches a config (B13 adversarial pass). The
+    # same commit lock as every writer of this config; under it the config must still be the
+    # one rendered and the crontab still the one compared (another writer may have come
+    # between), then the runnability guard, gen-cron --install as the account, the keys read
+    # back. Any failure puts the crontab read under the lock back.
+    local lk lkf now
+    lkf="$(dirname "$src")/.zfsbackup-commit.lock"
+    if ! { { [ -e "$lkf" ] || ( umask 022; : >> "$lkf" ); } && exec {lk}<"$lkf"; }; then
+        alarm "could not open the commit lock $lkf -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    if ! flock -w 60 "$lk"; then
+        exec {lk}<&-; alarm "another change to $src is being installed (lock held 60 s) -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    now=$(cksum < "$src" 2>/dev/null)
+    if [ "$now" != "$pin" ]; then
+        exec {lk}<&-; alarm "$src changed while this ran -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    if ! crontab_for_target > "$after" 2>/dev/null || [ "$(refresh_lines < "$after")" != "$(refresh_lines < "$cur")" ]; then
+        exec {lk}<&-; alarm "its crontab changed (or could not be read) while this ran -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    cp "$after" "$cur"
+    if ! ( assert_block_runnable_by "$(cron_target_user)" "$rend" ) >/dev/null 2>"$after"; then
+        exec {lk}<&-; alarm "the rendered block is not runnable by $acct ($(tail -1 "$after")) -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    local why=""
+    if ! gencron_as_target -c "$src" --install >/dev/null 2>"$after"; then
+        why="gen-cron.sh --install failed: $(tail -1 "$after")"
+    elif ! crontab_for_target > "$after" 2>/dev/null; then
+        why="its crontab could not be read back"
+    elif [ "$(refresh_keys < "$after")" != "$kr" ]; then
+        why="the installed jobs are not the approved ones"
+    fi
+    if [ -n "$why" ]; then
+        if _restore_target_crontab "$cur"; then
+            alarm "$why -- the previous crontab is back"
+        else
+            alarm "$why AND the previous crontab could not be put back ($CRON_ERR) -- restore by hand as $acct from: $cur"
+            exec {lk}<&-; rm -f "$rend" "$after"; return 1
+        fi
+        exec {lk}<&-; rm -f "$cur" "$rend" "$after"; return 1
+    fi
+    exec {lk}<&-
+    log "$acct: rewritten -- the same $nr job(s) in this release's form"
+    rm -f "$cur" "$rend" "$after"
+    return 0
+}
+cmd_cron_refresh() {
+    local yes=0 a
+    for a in "$@"; do
+        case "$a" in
+            --yes|-y) yes=1 ;;
+            *) die "usage: zfs-backup.sh cron-refresh [--yes]" ;;
+        esac
+    done
+    [ "$(id -u)" -eq 0 ] || die "cron-refresh reads every account's crontab: run it as root"
+    # The release the accounts' checkouts must be at: root's own (CRON_REFRESH_HEAD for a test run
+    # from a clone, which is not the release the accounts pull).
+    local head; head=${CRON_REFRESH_HEAD:-$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)} || die "cannot read the head of $SCRIPT_DIR"
+    [ -n "$head" ] || die "cannot read the head of $SCRIPT_DIR"
+    local alarms acct r any=0 rc=0 pending=0 t first pf
+    alarms=$(mktemp) || die "mktemp failed"
+    local sdir; sdir=$(dirname "$CRON_REFRESH_STATE")
+    while IFS= read -r acct; do
+        # "Could not read it" is not "no block" (adversarial pass): only an account that does
+        # not exist any more is passed over; a crontab that cannot be read is an alarm.
+        id "$acct" >/dev/null 2>&1 || { log "$acct: no such account any more -- passed over"; continue; }
+        t=$(mktemp) || die "mktemp failed"
+        if ! cron_read "$acct" "$t"; then
+            printf '%s: its crontab could not be read (%s) -- not compared\n' "$acct" "$CRON_ERR" >> "$alarms"
+            warn "$acct: its crontab could not be read ($CRON_ERR)"; rm -f "$t"; rc=1; continue
+        fi
+        grep -q '^# BEGIN zfs-backup-managed' "$t" || { rm -f "$t"; continue; }
+        rm -f "$t"
+        any=1
+        refresh_one "$acct" "$head" "$yes" "$alarms"; r=$?
+        pf="$sdir/cron-refresh.pending-$acct"
+        case "$r" in
+            0|1) [ "$yes" -eq 1 ] && rm -f "$pf" 2>/dev/null; [ "$r" -eq 1 ] && rc=1 ;;
+            2)  pending=1
+                # A checkout that never reaches the release (its pull failing) is not left to
+                # wait in silence: after a day it is an alarm too.
+                if [ "$yes" -eq 1 ]; then
+                    first=$(cat "$pf" 2>/dev/null)
+                    case "$first" in ''|*[!0-9]*) mkdir -p "$sdir" 2>/dev/null; date +%s > "$pf" 2>/dev/null; first=$(date +%s) ;; esac
+                    if [ $(( $(date +%s) - first )) -gt 86400 ]; then
+                        printf '%s: its checkout has not reached root'"'"'s release %s for over a day (its own git pull: see its git-pull.log) -- its cron block is not compared\n' "$acct" "${head:0:8}" >> "$alarms"
+                        rc=1
+                    fi
+                fi ;;
+            *) rc=1 ;;
+        esac
+    done < <(cron_known_accounts)
+    LOCAL_USER=""
+    [ "$any" -eq 1 ] || [ "$rc" -ne 0 ] || log "no account on this host has a managed cron block -- nothing to compare"
+    if [ -s "$alarms" ] && [ "$yes" -eq 1 ]; then
+        local sum last=""; sum=$(cksum < "$alarms")
+        [ -r "$CRON_REFRESH_STATE" ] && last=$(cat "$CRON_REFRESH_STATE" 2>/dev/null)
+        if [ "$sum" = "$last" ]; then
+            log "the same alarm was mailed before -- not again"
+        else
+            local notify="${ZFS_NOTIFY_SCRIPT:-/root/scripts/notify-fail.sh}"
+            if [ -x "$notify" ] && "$notify" "cron po aktualizacji: $(hostname -s)" "$(cat "$alarms")"; then
+                mkdir -p "$(dirname "$CRON_REFRESH_STATE")" 2>/dev/null
+                printf '%s\n' "$sum" > "$CRON_REFRESH_STATE" || warn "could not record the alarm at $CRON_REFRESH_STATE -- it is mailed again next time"
+            else
+                warn "the alarm could not be handed to $notify -- it stays in this log only"
+            fi
+        fi
+    elif [ ! -s "$alarms" ] && [ "$yes" -eq 1 ]; then
+        rm -f "$CRON_REFRESH_STATE" 2>/dev/null
+    fi
+    rm -f "$alarms"
+    # 3 = an alarm AND an account still pending: the self-update keeps trying the pending one.
+    [ "$rc" -ne 0 ] && [ "$pending" -ne 0 ] && return 3
+    [ "$rc" -ne 0 ] && return 1
+    [ "$pending" -ne 0 ] && return 2
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# mail -- the mail route of this host (F10 Poczta, #181; owner 2026-12-07; REV-20261212-B12)
+#
+#   mail [--tsv]                 recipient, sender, relay, login, health
+#   mail health                  one line; rc 0 fine, 1 mail is not getting out, 3 cannot tell
+#   mail test                    a test mail to the recipient, then what postfix did with it
+#   mail set [to=ADDR] [from=ADDR|-] [relay=HOST[:PORT]|-] [login=ACCOUNT|-]
+#            [--password-file=F] [--yes]
+#                                plan; --yes applies it (postfix files saved first, put back
+#                                on any failure), then a test mail when the route changed
+# The relay code is deploy.sh's (lib-mail.sh); the password is read from a file and never
+# printed. relay=- sends straight again; from=- removes this program's sender rewrite.
+# ---------------------------------------------------------------------------
+cmd_mail() {
+    local sub="${1:-}" to from relay login
+    # What lib-mail.sh reads from deploy.sh's globals: the recipient is the host setting.
+    NOTIFY_EMAIL_GIVEN=0; REPO_DIR="$SCRIPT_DIR"; NOTIFY_EMAIL=root; MAIL_HINT_TOOL=window
+    SMTP_RELAY=""; SMTP_USER=""; SMTP_FROM=""; SMTP_PASSWORD=""; SMTP_PASSWORD_FILE=""
+    case "$sub" in
+        ""|--tsv)
+            to=$(settings_effective alerts.email); to="${to%%$'\t'*}"
+            { read -r relay; read -r login; read -r from; } < <(mail_route_read)
+            local h; h=$(mail_health 2>/dev/null)
+            if [ "$sub" = --tsv ]; then
+                printf 'to\t%s\nfrom\t%s\nrelay\t%s\nlogin\t%s\nhealth\t%s\n' "$to" "$from" "$relay" "$login" "$h"
+            else
+                printf '  recipient  %s\n  sender     %s\n  relay      %s\n  login      %s\n  health     %s\n' \
+                    "$to" "$( [ "$from" = - ] && echo "- (root@$(hostname -f 2>/dev/null || hostname))" || echo "$from")" \
+                    "$( [ "$relay" = - ] && echo "- (straight to the recipient's server, port 25)" || echo "$relay")" "$login" "$h"
+            fi
+            return 0 ;;
+        health)
+            if [ "${2:-}" = --json ]; then
+                # The GUI's top bar (F10 point 5): state ok|bounced|waiting|unknown and the line.
+                local hl hrc st; hl=$(mail_health 2>/dev/null); hrc=$?
+                case "$hrc:$hl" in 0:*) st=ok ;; 1:BOUNCED*) st=bounced ;; 1:*) st=waiting ;; *) st=unknown ;; esac
+                printf '{"state":"%s","text":"%s"}\n' "$st" "$(printf '%s' "$hl" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037')"
+                return 0
+            fi
+            mail_health; return $? ;;
+        test)
+            to=$(settings_effective alerts.email); to="${to%%$'\t'*}"
+            command -v mail >/dev/null 2>&1 || die "mail test: no 'mail' command on this host -- alerts will not get out either"
+            MAIL_PROBE_WAIT="${MAIL_PROBE_WAIT:-30}" alert_delivery_probe "$to"; return $? ;;
+        set) shift ;;
+        *) die "usage: zfs-backup.sh mail [--tsv | health | test | set [to=ADDR] [from=ADDR|-] [relay=HOST[:PORT]|-] [login=ACCOUNT|-] [--password-file=F] [--yes]]" ;;
+    esac
+    local yes=0 pwf="" a k v n_to="" n_from="" n_relay="" n_login="" given=""
+    for a in "$@"; do
+        case "$a" in
+            --yes) yes=1 ;;
+            --password-file=*) pwf="${a#*=}" ;;
+            to=*|from=*|relay=*|login=*)
+                k="${a%%=*}"; v="${a#*=}"
+                case " $given " in *" $k "*) die "mail set: $k given twice" ;; esac
+                given="$given $k"
+                case "$k" in to) n_to="$v" ;; from) n_from="$v" ;; relay) n_relay="$v" ;; login) n_login="$v" ;; esac ;;
+            *) die "mail set: unknown argument '$a'" ;;
+        esac
+    done
+    [ -n "$given" ] || die "mail set: nothing to change (to=, from=, relay=, login=)"
+    { read -r relay; read -r login; read -r from; } < <(mail_route_read)
+    to=$(settings_effective alerts.email); to="${to%%$'\t'*}"
+    # Validation: the same checks as deploy.sh --smtp-relay (data, never evaluated).
+    local why
+    if [ -n "$n_to" ]; then settings_validate alerts.email "$n_to" >/dev/null || die "mail set: to='$n_to' -- $(settings_validate alerts.email "$n_to" 2>&1 | tail -1)"; fi
+    [ "$n_relay" = - ] && [ -n "$n_login" ] && [ "$n_login" != - ] && die "mail set: login=$n_login needs a relay (relay=- sends straight, without a login)"
+    local e_relay="${n_relay:-$relay}" e_login="${n_login:-$login}" e_from="${n_from:-$from}"
+    [ "$e_login" = - ] && e_login=""; [ "$e_from" = - ] && e_from=""
+    case "$e_from" in "("*) e_from="" ;; esac
+    if [ -n "$n_login" ] && [ "$n_login" != - ] && [ "$e_relay" = - ]; then die "mail set: login=$n_login needs a relay -- give relay=HOST[:PORT] too"; fi
+    if [ "$e_relay" != - ]; then
+        why=$(smtp_relay_args_check "$e_relay" "$e_login" "$e_from") || die "mail set: ${why#--smtp-}"
+    elif [ -n "$n_from" ] && [ "$n_from" != - ]; then
+        why=$(smtp_relay_args_check "localhost" "" "$n_from") || die "mail set: ${why#--smtp-}"
+    fi
+    # A login (new, or a relay change that keeps one) needs its password now.
+    local need_pw=0
+    { [ -n "$n_login" ] && [ "$n_login" != - ]; } && need_pw=1
+    { [ -n "$n_relay" ] && [ "$n_relay" != - ] && [ -n "$e_login" ]; } && need_pw=1
+    if [ "$need_pw" = 1 ] && [ -z "$pwf" ]; then die "mail set: the login $e_login needs its password: --password-file=FILE (first line)"; fi
+    echo "Mail of $(hostname -f 2>/dev/null || hostname) -- plan:"
+    [ -n "$n_to" ]    && echo "  recipient  ${to:-?} -> $n_to"
+    [ -n "$n_from" ]  && echo "  sender     $from -> $n_from"
+    [ -n "$n_relay" ] && echo "  relay      $relay -> $n_relay"
+    [ -n "$n_login" ] && echo "  login      $login -> $n_login"
+    [ "$need_pw" = 1 ] && echo "  password   from the file given (not shown)"
+    { [ -n "$n_relay" ] || [ -n "$n_login" ] || [ -n "$n_from" ]; } \
+        && echo "  postfix files are copied to /etc/postfix/zfs-backup-relay.bak-<time> first and put back if any step fails"
+    if [ "$yes" != 1 ]; then echo "plan only -- nothing changed; add --yes to apply"; return 0; fi
+    [ "$(id -u)" -eq 0 ] || die "mail set: changing the mail route and the host settings requires root"
+
+    # One transaction (REV-20261212-B12 F2). First everything that can refuse, before anything
+    # is written: postfix present, the password readable, the relay reachable. Then one copy of
+    # the postfix files, the route, and the recipient LAST; any failure after the copy puts the
+    # files back, so a refused route never leaves a changed recipient behind.
+    local rc=0 route=0 txn=""
+    { [ -n "$n_relay" ] || [ -n "$n_login" ] || [ -n "$n_from" ]; } && route=1
+    local relay_on=0; [ "$route" = 1 ] && { [ -n "$n_relay" ] || [ -n "$n_login" ]; } && [ "$e_relay" != - ] && relay_on=1
+    if [ "$route" = 1 ]; then
+        command -v postconf >/dev/null 2>&1 || die "mail set: postfix is not installed here -- run deploy.sh --smtp-relay=$e_relay once (it installs postfix); nothing changed"
+    fi
+    SMTP_PASSWORD=""
+    if [ "$relay_on" = 1 ]; then
+        if [ -n "$e_login" ]; then
+            IFS= read -r SMTP_PASSWORD < "$pwf" 2>/dev/null || [ -n "$SMTP_PASSWORD" ] || die "mail set: cannot read the password from $pwf -- nothing changed"
+            case "$SMTP_PASSWORD" in *[[:cntrl:]]*) die "mail set: the password contains a control character -- nothing changed" ;; esac
+        fi
+        local r_host="${e_relay%%:*}" r_port=587
+        case "$e_relay" in *:*) r_port="${e_relay#*:}" ;; esac
+        smtp_port_open "$r_host" "$r_port" || die "mail set: cannot open a connection to $r_host:$r_port from this host (firewall, wrong port or name?) -- nothing changed"
+    fi
+    if [ "$route" = 1 ]; then
+        txn=$(mail_postfix_snapshot) || { SMTP_PASSWORD=""; warn "mail set: nothing changed"; return 1; }
+        if [ -n "$n_relay" ] || [ -n "$n_login" ]; then
+            if [ "$e_relay" = - ]; then
+                # The relay off and, when given, the sender (lab 2026-12-12: relay=- from=- left
+                # the sender behind).
+                mail_postfix_saved mail_relay_off "$n_from" || rc=1
+            else
+                SMTP_RELAY="$e_relay"; SMTP_USER="$e_login"; SMTP_FROM="$e_from"
+                smtp_relay_setup || rc=1
+                # smtp_relay_setup only ever SETS a sender; from=- removes it after.
+                [ "$rc" = 0 ] && [ "$n_from" = - ] && { mail_postfix_saved mail_sender_set - || rc=1; }
+            fi
+        else
+            mail_postfix_saved mail_sender_set "$n_from" || rc=1
+        fi
+    fi
+    SMTP_PASSWORD=""
+    if [ "$rc" = 0 ] && [ -n "$n_to" ]; then
+        if settings_set alerts.email "$n_to"; then log "recipient: $n_to"
+        else warn "could not write alerts.email"; rc=1; fi
+    fi
+    if [ "$rc" != 0 ]; then
+        if [ -z "$txn" ]; then
+            warn "mail set: nothing changed"
+        elif mail_postfix_restore "$txn"; then
+            warn "mail set: nothing changed -- the mail route is back as it was (files from $txn); the recipient was not changed"
+        else
+            warn "mail set: FAILED, and the postfix files could not all be put back -- restore them by hand from $txn; the recipient was not changed"
+        fi
+        return 1
+    fi
+    if [ "$route" = 1 ] || [ -n "$n_to" ]; then
+        to=$(settings_effective alerts.email); to="${to%%$'\t'*}"
+        command -v mail >/dev/null 2>&1 && { MAIL_PROBE_WAIT=30 alert_delivery_probe "$to" || rc=1; }
+    fi
+    return "$rc"
+}
+
 cmd_settings() {
     local sub="${1:-}"
     case "$sub" in
@@ -26662,6 +27068,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         run-replicas)     shift; cmd_run_replicas "$@" ;;
         run-relation)     shift; cmd_run_relation "$@" ;;
         settings)         shift; cmd_settings "$@" ;;
+        mail)             shift; cmd_mail "$@" ;;
+        cron-refresh)     shift; cmd_cron_refresh "$@" ;;
         install-media-trigger) shift; cmd_install_media_trigger "$@" ;;
         prepare-media)    shift; cmd_prepare_media "$@" ;;
         remove-media-trigger)  shift; cmd_remove_media_trigger "$@" ;;

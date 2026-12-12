@@ -49,6 +49,7 @@
 !/install.sh
 !/lib-backup-common.sh
 !/lib-cron.sh
+!/lib-mail.sh
 !/lib-pairing.sh
 !/lib-profile.sh
 !/lib-record.sh
@@ -82,6 +83,7 @@
 !/tui/grid.py
 !/tui/hand-edits.py
 !/tui/lang/en.json
+!/tui/mail.sh
 !/tui/new-relation.sh
 !/tui/replica-delete.sh
 !/tui/replica.sh

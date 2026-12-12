@@ -158,7 +158,7 @@ relacji, od której zaczyna się odzysk, nadal wymaga roota.
 | F9 | Plik -- eksport/import (F3), Przywróć (F4), podłącz/odłącz nośnik wymienny (F6) |
 | Ctrl-G | Grupuj po relacji (F2, F4; potem ramka proponuje „oś czasu” w F2, „jedna lista” w F4); w F2 grupy leżą na tej samej osi, a grupy z trwającym biegiem są pierwsze; podpis na dolnej ramce listy |
 | Ctrl-K | Przełącz kolejkę i historię (F2); ramka mówi „Ctrl-K historia” albo „Ctrl-K kolejka”, a tytuł nazywa widok; po przełączeniu kursor staje na pierwszym biegu trwającym, a gdy go nie ma, na pierwszym wierszu pod kreską |
-| F10 | Ustawienia (`settings.ini` hosta, zobacz [Alerty](#alerty)) |
+| F10 | Ustawienia (`settings.ini` hosta, zobacz [Alerty](#alerty)); pozycja „Poczta” otwiera okno poczty (odbiorca, nadawca, serwer pośredniczący, mail próbny) |
 | F12 | Wyjście |
 
 Odzysk z dysku (dawne okno F11 Odzysk) jest od 2026-10-27 w F4 Kopie: wiersz dysku, F9. F11 jest wolne.
@@ -212,6 +212,16 @@ pulę, zwykle na dysk, który się wypina. Każdy przebieg jest objęty klamrą 
   OK. Alarm „kopia stoi” (STALLED): postęp kopii (zapisane bajty, z rekordów postępu silników)
   niezmieniony przez 1 h daje WARNING, przez 6 h CRITICAL; brak widocznego rekordu postępu nie jest
   liczony jako zastój.
+- **Dysk niewymieniany jest zgłaszany** (`rotate_every = 7d`, `add-replica --rotate-every=7d`, GUI F6
+  „Wymiana dysku”; 1.1). Monitor wieku wyżej pilnuje kopii; dysk kopiowany co noc i nigdy niewyjmowany
+  z serwera jest dla niego świeży. Z `rotate_every` linia monitora (`zfs-media-gate.sh rotation`) co
+  kwadrans szuka dysku repliki bez importu (zaimportowany albo w slocie: skan `zpool import`) i zapisuje,
+  który dysk jest w użyciu od kiedy (`<etykieta>.rotation`). Po tym czasie bez wymiany wysyła mail
+  „disk not swapped” (rc 2). Wymiana to inny dysk, gdy replika ma kilka (`media_guids`); przy jednym
+  dysku -- wyjęcie i ponowne włożenie. Dysk trzymany poza serwerem jest w porządku. Dysk uznaje się za
+  wyjęty, gdy dwa kolejne sprawdzenia go nie widziały, więc jeden dysk wyjęty na krócej niż ok. pół
+  godziny to nie wymiana. Tylko nośnik wymienny; brak pola = bez pilnowania.
+  `zfs-media-gate.sh status` mówi „in the slot but not imported” o dysku zostawionym w serwerze po biegu.
 - **Pierwsza kopia, która się nie zmieści, jest odrzucana.** Przed zapisem brama sumuje źródła, które
   nie mają jeszcze kopii na nośniku (`zfs used` na źródle) i porównuje z wolnym miejscem; gdy go
   brakuje, odmawia z rc 2 (alert) i eksportuje dysk. Liczba, której nie da się odczytać, pomija
@@ -1427,6 +1437,38 @@ z `prune = no` jest pomijany w połączonej drabinie, ale zachowuje swojego stra
 a `alert-digest.sh` raz dziennie wysyła jedno zgrupowane podsumowanie; jeśli o to poprosisz, każde
 ustalenie przychodzi mailem w chwili, gdy się pojawi. Ustalenie idzie dokładnie jedną z tych dwóch
 dróg, więc nigdy nie jest zgłaszane dwa razy. Tekst maili jest po polsku.
+
+### Droga poczty: F10 -> Poczta (`zfs-backup.sh mail`)
+
+Dokąd i jak host wysyła, w jednym oknie (F10, pozycja „Poczta: odbiorca, nadawca, serwer
+pośredniczący, mail próbny”) albo poleceniem `zfs-backup.sh mail`:
+
+- **Odbiorca** (`alerts.email`), **nadawca** (adres, jakim wychodzi `root@<host>`: `smtp_generic_maps`
+  postfixa; „-” = `root@<host>`), **serwer pośredniczący** (`HOST:PORT` dostawcy poczty; 587 STARTTLS,
+  465 TLS od pierwszego bajtu; „-” = prosto do serwera odbiorcy na porcie 25, u wielu operatorów
+  zablokowanym) i **konto** z hasłem (okno hasła; hasło nie jest pokazywane, nie trafia do linii
+  poleceń ani do planu; trafia do `/etc/postfix/sasl_passwd` z uprawnieniami 600 i razem z nim do kopii niżej).
+- **Zapisz zmiany** pokazuje plan (`zfs-backup.sh mail set ...`); **Uruchom** najpierw kopiuje
+  `main.cf`, `sasl_passwd(.db)` i `smtp_generic` do `/etc/postfix/zfs-backup-relay.bak-<czas>`,
+  przywraca je, gdy zawiedzie którykolwiek krok, `postfix check` albo przeładowanie, a potem wysyła
+  mail próbny. Okno pokazuje, co postfix z nim zrobił: doręczył (linia z logu), serwer odrzucił
+  (przyczyna i jedna rzecz do zmiany) albo mail czeka (przyczyna z kolejki).
+- **Stan** i górny pasek: mail odrzucony (`status=bounced`) po ostatnim, który wyszedł, w ciągu
+  24 godzin, albo mail czekający w kolejce ponad godzinę, daje na górnym pasku GUI czerwone
+  **POCZTA NIE WYCHODZI (F10)** (`zfs-backup.sh mail health`: rc 0 dobrze, 1 nie wychodzi, 3 nie
+  wiadomo -- to nie postfix). Log postfixa jest czytany z dziennika systemd, a gdy nie ma tam linii doręczeń, z
+  `/var/log/mail.log`.
+- Kod serwera pośredniczącego to ten sam, który wykonuje `deploy.sh --smtp-relay` (`lib-mail.sh`).
+  `relay=-` przestawia też TLS z powrotem na „gdy się da” (`smtp_tls_security_level = may`). Okno
+  wymaga postfixa; host bez niego dostaje go raz z `deploy.sh --smtp-relay`.
+
+```bash
+zfs-backup.sh mail                                   # odbiorca, nadawca, serwer, konto, stan
+zfs-backup.sh mail test                              # mail próbny i co postfix z nim zrobił
+zfs-backup.sh mail set relay=smtp.firma.pl:587 login=kopie@firma.pl \
+    from=kopie@firma.pl --password-file=/root/pw     # plan; --yes go wykonuje
+zfs-backup.sh mail set relay=- --yes                 # znów prosto, bez logowania
+```
 
 ### Wybór rytmu
 
