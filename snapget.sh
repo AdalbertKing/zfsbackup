@@ -42,9 +42,10 @@ set -o pipefail
 #                    removes a reserved family from the target.
 #   --first-copy=second-oldest  With -e: the FIRST copy into a target that does not
 #                    exist yet starts at the second-oldest snapshot (weekly,
-#                    monthly or yearly only), not the newest; the next run sends
-#                    the rest with -I. The oldest is left out (B17 #204). Not with
-#                    -r or -H. Default: newest.
+#                    monthly or yearly only), not the newest; a second pass of
+#                    the same run sends the rest with -I (#D11), so the target
+#                    ends the run at the newest. The oldest is left out (B17
+#                    #204). Not with -r or -H; -i and -f are refused. Default: newest.
 #   --source-keep=N  After a SUCCESSFUL non-recursive pull of a snapshot this run
 #                    made with -m, destroy on the SOURCE this job's own older
 #                    snapshots (-m prefix + this engine's timestamp, or its
@@ -564,6 +565,7 @@ USE_EXISTING_SNAPSHOT=0
 declare -a EXCLUDE_SNAPS=()
 SOURCE_KEEP=0      # --source-keep=N (W5, 2026-11-12); 0 = never touch the source
 FIRST_COPY=newest  # --first-copy=newest|second-oldest (B17 #204, 2026-12-08)
+FC_SECOND_PASS=0   # #D11: set by process_dataset when its first copy stopped at the second-oldest
 # -q: quiesce the Proxmox guest that owns each SOURCE dataset before
 # snapshotting it. Unlike snapsend.sh's -q, the guest is on the REMOTE host
 # here, so the whole freeze/snapshot/thaw runs in one remote invocation --
@@ -2169,7 +2171,8 @@ process_dataset() {
            && [ -z "$(zfs list -H -t snapshot -o name -d 1 "$tgt_dataset" 2>/dev/null | sed -n 1p)" ]; then
             case "${src_snaps[1]}" in
                 *_weekly_*|*_monthly_*|*_yearly_*)
-                    log 1 "First copy from the second-oldest snapshot @${src_snaps[1]} -- the oldest, @${src_snaps[0]}, is left out; the $(( ${#src_snaps[@]} - 2 )) snapshot(s) after it follow with -I on the next run"
+                    log 1 "First copy from the second-oldest snapshot @${src_snaps[1]} -- the oldest, @${src_snaps[0]}, is left out; the $(( ${#src_snaps[@]} - 2 )) snapshot(s) after it follow with -I in a second pass of this run"
+                    FC_SECOND_PASS=1
                     latest_snap="${src_snaps[1]}" ;;
                 *)  log 1 "First copy from the newest snapshot: the second-oldest, @${src_snaps[1]}, is not a weekly, monthly or yearly one" ;;
             esac
@@ -3220,6 +3223,14 @@ if [ "$SOURCE_KEEP" -gt 0 ] && [ $SKIP_INTERMEDIATES -ne 1 ]; then
     echo "Error: --source-keep needs -i (one new snapshot per run on each medium)" >&2
     exit 1
 fi
+# #D11 round 2 (fresh-context check, 2026-12-12): --first-copy=second-oldest promises the
+# history from the second-oldest to the newest. -i sends only the newest (what lies between
+# never arrives, rc 0); -f destroys the target the first pass just filled and resends the
+# newest alone. Refused rather than half-honoured.
+if [ "$FIRST_COPY" = second-oldest ] && { [ $SKIP_INTERMEDIATES -eq 1 ] || [ $FORCE_FULL_SEND -eq 1 ]; }; then
+    echo "Error: --first-copy=second-oldest carries the history from the second-oldest to the newest; it takes neither -i (newest only) nor -f (full resend)" >&2
+    exit 1
+fi
 # W5 (2026-11-12): under a DECLARED -e the Proxmox-reserved families are never adopted.
 # Added here, before the quiesce paths below switch USE_EXISTING_SNAPSHOT on for their
 # own snapshots, so only the operator's -e gets it. An -m that itself names a reserved
@@ -3946,7 +3957,7 @@ for src_path in "${DATASETS[@]}"; do
         }
     else
         stats_start=$(date +%s); STATS_BYTES=""
-        _pd_ok=0; PD_FAILED_SEND=""; _xonly_before=$ADOPT_XONLY
+        _pd_ok=0; PD_FAILED_SEND=""; _xonly_before=$ADOPT_XONLY; FC_SECOND_PASS=0
         process_dataset "$src_path" "$dataset" "$REMOTE_USER" "$REMOTE_HOST" && _pd_ok=1
         # -e on a pvesr target whose failed step sent a snapshot that is now gone from it:
         # pvesr's forced receive destroyed it. Planned again once, after that receive ends
@@ -3958,7 +3969,18 @@ for src_path in "${DATASETS[@]}"; do
            && pvesr_planned_gone "$PD_FAILED_SEND" "$REMOTE_USER" "$REMOTE_HOST"; then
             log 0 "'$src_path' is a Proxmox replication (pvesr) target and a snapshot this run planned is gone from it -- pvesr's receive destroys what its own source pruned, and none are held there (a hold wedges pvesr). Planning it again once, after that receive ends."
             pvesr_retry_wait "$src_path" "$REMOTE_USER" "$REMOTE_HOST"
+            FC_SECOND_PASS=0
             process_dataset "$src_path" "$dataset" "$REMOTE_USER" "$REMOTE_HOST" && _pd_ok=1
+        fi
+        # #D11 (owner 2026-12-12: "dwa przebiegi jeden po drugim"): a first copy that
+        # stopped at the second-oldest snapshot is followed at once, in this run, by a
+        # second pass that carries the rest with -I. The target ends the job at the
+        # source's newest snapshot, so a replica that reports OK after it is current; a
+        # failed second pass fails the member, and the job's rc says so.
+        if [ $_pd_ok -eq 1 ] && [ "$FC_SECOND_PASS" -eq 1 ]; then
+            FC_SECOND_PASS=0
+            log 1 "'$src_path': first copy done at the second-oldest snapshot -- second pass: the rest with -I up to the newest"
+            process_dataset "$src_path" "$dataset" "$REMOTE_USER" "$REMOTE_HOST" || _pd_ok=0
         fi
         if [ $_pd_ok -eq 1 ]; then
             emit_stats "$dataset" "$src_path" "success" "$(( $(date +%s) - stats_start ))" "$STATS_RESUMED" "$STATS_BYTES"

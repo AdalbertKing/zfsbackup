@@ -6,6 +6,30 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+
+## [1.0.59] — 2026-12-12
+
+### A replica "with full history" is complete after its first run (#D11, REV-20261212-B09)
+
+- A replica with `first_copy = second-oldest` (GUI: "Collector copy with full history") copied
+  only each dataset's second-oldest snapshot on its first run and left the rest for the next run,
+  while its status already said OK. The same run now makes a second pass with `-I` up to the
+  newest snapshot, so the medium ends the job current. A failed second pass fails the job.
+- `first_copy = second-oldest` is refused together with `history = newest` (or `keep` without
+  `history`), and the engine refuses `--first-copy=second-oldest` with `-i` or `-f`: either would
+  have ended without the history it promises.
+
+### Short source retention and passive relationships vs the GUI (#D10, REV-20261211-B08)
+
+- `set-tiers --keep=N` on a tier holding an age in another unit (yearly `-h768` under the short
+  source retention) made it `-h1`: the yearly tier pruned after an hour. Refused now, naming
+  `--retain=-Y1` (count) and `--retain=-h1` (age); the tier's own unit (`-w4` -> `-w6`) is unchanged.
+- Change relationship: under the short source retention, Schedule -> Set manually no longer opens the
+  count table (it says N h and how to return to counts); changing N is refused when a dataset of
+  the relationship has no archive, by name. The new-relationship plan names each such dataset.
+- A passive relationship has no source retention: no "Retencja źródła" row or window in the GUI,
+  and `set-tiers` refuses source-side ops.
+
 ## [1.0.58] — 2026-12-10
 
 ### Documentation and the interactive tutorial brought to 1.0.57

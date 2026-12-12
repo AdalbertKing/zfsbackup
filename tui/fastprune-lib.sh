@@ -17,7 +17,7 @@
 fp_ask() {
     local v="$1" ask bad
     if [ "${2:-}" = edit ]; then
-        ask="$(T 'Ile godzin żyje na źródle każda migawka (wszystkie szczeble). Puste = bez zmiany.\nCzyszczenie co godzinę; monitor zostaje tylko szczeblom częstszym niż ta liczba --\nwieku rzadszych pilnuje archiwum (kopia pasywna z repliki na kolektorze).')"
+        ask="$(T 'Ile godzin żyje na źródle każda migawka (wszystkie szczeble). Puste = bez zmiany.\nCzyszczenie co godzinę; monitor zostaje tylko szczeblom częstszym niż ta liczba --\nwieku rzadszych pilnuje archiwum (kopia pasywna z repliki na kolektorze).\nWyłączenie: Harmonogram -> szablon (liczby sztuk z szablonu).')"
         bad="$(T 'Liczba godzin: same cyfry, puste = bez zmiany.')"
     else
         ask="$(T 'Ile godzin żyje na źródle każda migawka (wszystkie szczeble). Puste = wyłączone.\nCzyszczenie co godzinę; monitor zostaje tylko szczeblom częstszym niż ta liczba --\nwieku rzadszych pilnuje archiwum (kopia pasywna z repliki na kolektorze).')"
@@ -44,6 +44,42 @@ fp_ask() {
     done
 }
 
+
+# #D10 (site-B 2026-12-11): fp_unarchived "<dataset> <dataset>..." -> te z nich (przecinek+spacja),
+# których nie obejmuje żadna aktywna kopia pasywna na tym hoście (archiwum krótkiej retencji:
+# replika pvesr ląduje pod tą samą nazwą, kopia pasywna bierze ją dalej). Obejmuje = źródło kopii
+# to ten dataset albo jego przodek. rpool/data z archiwum -- tak; rpool/ROOT bez -- wypisany.
+# REV-20261211-B08 F3 (fail closed): pusty wynik znaczy "każdy ma archiwum" TYLKO przy rc 0.
+# rc 2 = nie udowodniono: status padł, JSON zły, kształt nie ten (np. "relations":[null]),
+# lista niepełna (not_readable), Python padł. Archiwum = relacja pasywna lokalna w stanie
+# "active" -- nie samo "nie removed" (seeding/pending_enroll jeszcze niczego nie trzyma).
+fp_unarchived() {
+    local _j _o
+    _j="$("$ZB" status --json 2>/dev/null)" || return 2
+    _o="$(printf '%s' "$_j" | "$PY" -c '
+import sys, json
+want = [d for d in sys.argv[1].split() if d and d != "-"]
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(3)
+if not isinstance(doc, dict) or not isinstance(doc.get("relations"), list) or doc.get("not_readable"):
+    sys.exit(3)
+src = []
+for r in doc["relations"]:
+    if not isinstance(r, dict):
+        sys.exit(3)
+    ss = r.get("sources") or []
+    if not isinstance(ss, list) or not all(isinstance(s, str) for s in ss):
+        sys.exit(3)
+    if r.get("state") != "active" or str(r.get("passive") or "") != "1" or (r.get("peer_host") or "-") not in ("", "-"):
+        continue
+    src += [s.rsplit(":", 1)[-1] for s in ss if s]
+out = [d for d in want if not any(d == s or d.startswith(s + "/") for s in src)]
+print("OK:" + ", ".join(out))' "$1" 2>/dev/null)" || return 2
+    case "$_o" in OK:*) ;; *) return 2 ;; esac
+    printf '%s\n' "${_o#OK:}" | tr -d '\r'
+}
 
 # U136 / REV-20261104-187 runda 3: krótka retencja źródła czytana z CONFIGU relacji (show-tiers),
 # nie z ukrytego szablonu: N, gdy każdy szczebel z migawkami trzyma `retain = -h<N>` (to samo N)

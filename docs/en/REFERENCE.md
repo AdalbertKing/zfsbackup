@@ -778,7 +778,7 @@ freeze runs there. Four flags exist only here:
 | `-s` | Snapshot-only, no transfer: takes the source snapshot(s) where the source lives (over ssh for `[user@]host:dataset`, locally for a bare dataset) and stops: nothing is sent, received, held, bookmarked, mirrored or created here. For datasets that another mechanism already copies (`pvesr` in a Proxmox cluster) and that only need this relation's own snapshot family. Takes exactly one positional argument (the source list); a target argument and every flag that only shapes a transfer are refused before any ssh or snapshot (`-e -t -M -f -F`, and `-z -Z -g -N -l -A -b -H -i -T -w -o -x -u -U -E`). `-m -j -v -n -r -R -X -S -q -Q -L -p -k -K -O -c` stay. Needs neither mbuffer nor a compressor. `-n` prints one `PLAN=SNAPSHOT-ONLY src=<dataset>` line per selected dataset. Stats status is `snapshot_only` or `snapshot_only_failed`, never `success`. `-q` needs a remote source here (a local one is refused; use `snapsend.sh -q`) |
 | `-Q <SECONDS>` | How long the remote deadman waits before thawing unconditionally (default 120, minimum 10). Only meaningful with `-q` |
 | `--source-keep=N` | For an active replica (`-m`, `-i`): after a successful pull of the snapshot this run made, destroy on the **source** the job's own older snapshots (exact `-m` prefix plus the engine's timestamp, or its `_crash_` quiesce form) beyond the N newest. Only snapshots that a run of this same target stamped (user property `zfsbackup:srckeep-owner`, naming the target and its pool GUID, so two rotating disks of one pool name are two owners; a successful quiesce window's snapshot is stamped too) **and** that the target holds (by GUID) are pruned, so with several media each medium's head stays on the source until that medium's own next run. Unstamped snapshots (older history, an `-H` seed, one made by hand), other families and other jobs' snapshots are never touched. A failed listing or destroy is a warning, not a failed run; `-n` destroys nothing; under `-r` nothing is pruned, under `-R` each dataset on its own. N is a whole number of at least 1. Refused with `-e`, with `-s`, without `-m` and without `-i`; `snapsend.sh` refuses it (pull only). `gen-cron.sh` writes `--source-keep=1` for an active replica with `keep` that runs with `-i`, see [What the generator enforces](#what-the-generator-enforces) |
-| `--first-copy=newest\|second-oldest` | With `-e`: the first copy into a target that holds no snapshot yet. `newest` (default) sends the newest eligible snapshot; `second-oldest` sends the second-oldest one when its name is a weekly, monthly or yearly one (otherwise the newest), and the next run carries the rest with `-I`; the oldest is left out. Not with `-r` or `-H`. `gen-cron.sh` writes it for a passive replica with `first_copy = second-oldest`. Also with `-e`: a target snapshot whose name the source reused for a new snapshot (other GUID, the old GUID no longer on the source) is destroyed before the receive, so the new one can arrive (B17) |
+| `--first-copy=newest\|second-oldest` | With `-e`: the first copy into a target that holds no snapshot yet. `newest` (default) sends the newest eligible snapshot; `second-oldest` sends the second-oldest one when its name is a weekly, monthly or yearly one (otherwise the newest), and a second pass of the same run carries the rest with `-I`; the oldest is left out. Not with `-r`, `-H`, `-i` or `-f` (refused). `gen-cron.sh` writes it for a passive replica with `first_copy = second-oldest`. Also with `-e`: a target snapshot whose name the source reused for a new snapshot (other GUID, the old GUID no longer on the source) is destroyed before the receive, so the new one can arrive (B17) |
 
 ```bash
 snapget.sh -v1 pool/data backuppool/data_backup
@@ -1150,6 +1150,15 @@ The rules:
   prunes run send minute + 20 and source prunes send minute + 40. Per-section
   `send_schedule_<tier>` and `prune_schedule_<tier>` override the block's values.
 - `zfs-backup.sh show-tiers NAME`, `set-tiers` and `edit-relation` read and change these blocks.
+- `set-tiers --keep=N` changes the number and keeps the retention letter (`-w4` with `--keep=6` gives
+  `-w6`). It refuses when the tier holds an age in another unit (yearly `-h768` from the short
+  source retention: `--keep=1` would give `-h1`); say `--retain=-Y1` (count) or `--retain=-h1` (age).
+- A passive relationship (`PASSIVE=1`, `snapget -e`) neither makes nor prunes the source's snapshots:
+  `set-tiers` refuses `--src-tier`, `--add-src-tier` and `--drop-src-tier`, and the GUI shows no
+  "Source retention" for it.
+- The short source retention (GUI, remote snapshots) covers every dataset of the relationship.
+  Changing N is refused when a dataset has no archive (a passive copy on this host); the window
+  names it. Back to counts: Schedule -> choose a template.
 
 ### Section types
 
