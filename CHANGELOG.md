@@ -6,6 +6,27 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.61] — 2026-12-14
+
+### A failed look for the replica disk is not "no disk" (rotate_every, REV-20261214-B15)
+
+- The swap monitor read any failed `zpool` call as "no disk of this replica in the server"; two
+  such looks counted a single disk as taken out, so the next look counted as a swap. Now a
+  `zpool list` error other than "no such pool", a scan that fails or says neither pools nor "no
+  pools available to import", and a `--dir` that does not exist (ZFS 2.4.4 reports it as "no pools
+  available", measured), and an imported pool whose guid cannot be read, are UNKNOWN (rc 3), and
+  the rotation record is left as it was.
+
+### Crontabs are compared after the update to 1.0.60 too; the replica plan shows removed cron lines (REV-20261213-B14)
+
+- The update to 1.0.60 was applied by 1.0.59's updater, which has no crontab comparison, so no
+  crontab was compared until the next release. The hourly update now compares once whenever no
+  comparison is recorded for the current release (`cron-refresh-rev` in the update state directory),
+  so a host that comes to this release from 1.0.59 or older (an update held back, say) compares at
+  the first hourly run after it; a host at 1.0.60 compares when this release is applied.
+- F6, replica plan: "Zadanie w cronie" lists lines that go (`-`, e.g. the swap monitor after
+  "Wymiana dysku" is cleared) as well as those that come (`+`).
+
 ## [1.0.60] — 2026-12-12
 
 ### A replica's disk that is not swapped is reported (1.1, owner 2026-12-12)

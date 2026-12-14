@@ -2444,6 +2444,7 @@ UPDATE_HOLD_FILE="$UPDATE_STATE_DIR/update-hold"
 GRANT_DATASETS_FILE="$UPDATE_STATE_DIR/grant-datasets"
 APPLIED_REV_FILE="$UPDATE_STATE_DIR/applied-revision"
 CRON_REFRESH_PENDING="$UPDATE_STATE_DIR/cron-refresh-pending"
+CRON_REFRESH_REV="$UPDATE_STATE_DIR/cron-refresh-rev"   # REV-20261213-B14: see update-control.sh
 
 # Fails closed: a symlinked or group/world-writable state directory is treated
 # as untrustworthy and stops the caller rather than being used anyway. Every
@@ -2698,7 +2699,17 @@ do_hold_updates() {
 # REV-20261212-B13; the reason is written there).
 refresh_crons() {   # <revision-8>
     [ -e "$UPDATE_STATE_DIR/no-auto-apply" ] && return 0
+    # REV-20261213-B14 round 2 (Reviewer F1): the pending marker goes down FIRST, and the revision
+    # is recorded only once it is down. A run killed anywhere from here leaves the marker or no
+    # matching record -- both compare again at the next hourly run; only an ending removes it.
+    if write_state_file "$CRON_REFRESH_PENDING" "$1"; then
+        write_state_file "$CRON_REFRESH_REV" "$1" \
+            || warn "could not record $CRON_REFRESH_REV -- the crontabs are compared again at the next hourly run"
+    else
+        warn "could not write $CRON_REFRESH_PENDING -- the revision is not recorded; the crontabs are compared again at the next hourly run"
+    fi
     if [ ! -f "$REPO_DIR/zfs-backup.sh" ]; then
+        remove_state_file "$CRON_REFRESH_PENDING" 2>/dev/null
         warn "$REPO_DIR/zfs-backup.sh is missing -- the crontabs were not compared with $1"
         return 0
     fi
@@ -2829,7 +2840,16 @@ do_self_update() {
             return 0
         fi
         log "already at $(printf '%.8s' "$current") -- nothing to update"
-        [ -e "$CRON_REFRESH_PENDING" ] && refresh_crons "$(printf '%.8s' "$current")"
+        if [ -e "$CRON_REFRESH_PENDING" ] \
+           || [ "$(read_state_file "$CRON_REFRESH_REV" 2>/dev/null)" != "$(printf '%.8s' "$current")" ]; then
+            # Like the re-apply above (REV-20261210-B02 F1): cron-refresh --yes installs as root,
+            # never from a locally modified tree.
+            if [ -n "$dirty" ]; then
+                warn "$REPO_DIR is not clean -- the crontabs were not compared with $(printf '%.8s' "$current")"
+            else
+                refresh_crons "$(printf '%.8s' "$current")"
+            fi
+        fi
         return 0
     fi
 
