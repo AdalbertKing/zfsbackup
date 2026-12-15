@@ -232,12 +232,19 @@ pulę, zwykle na dysk, który się wypina. Każdy przebieg jest objęty klamrą 
   głośnika dochodzi tylko kodek (HP EliteDesk: głośnik PC milczał, kodek był głośny). Linia maila mówi
   „beep sent (sound card, PC speaker)” albo jedno z nich, „beep FAILED (...)”, albo że host nie ma
   głośnika. `deploy.sh --enable-beep` pokazuje plan, a z `--yes`: dla takiej karty instaluje
-  `alsa-utils` (gdy go brak), raz zapisuje mikser (`/etc/zfs-snapshot-all/beep-mixer-before.state`), ustawia Master
+  `alsa-utils` (gdy go brak; nieudana instalacja odświeża listy pakietów i próbuje ponownie, potem pakiety samego wydania, `-t <codename>`, z ostrzeżeniem), raz zapisuje mikser (`/etc/zfs-snapshot-all/beep-mixer-before.state`), ustawia Master
   i Speaker na 100% bez wyciszenia, zapamiętuje to na start (`alsactl store`) i raz odgrywa pisk; oraz
   ładuje moduł głośnika PC `pcspkr` (zablokowany na Proxmox VE 9, pomiar na labie) teraz i przy każdym
   starcie (`/etc/modules-load.d/zfs-snapshot-all-beep.conf`). `--disable-beep` cofa oba (zapisany
   mikser wraca; `alsa-utils` zostaje), `--uninstall` usuwa plik modules-load, gdy jest nasz. Serwer bez
   głośnika milczy; alarmem jest mail.
+  `deploy.sh --beep-status` (tylko odczyt) mówi, czy pisk jest tu ustawiony (rc 0), albo czego brak
+  (rc 1). `add-replica` z `rotate_beep` pyta o to: plan wymienia braki, a `--install` uruchamia wtedy
+  `deploy.sh --enable-beep --yes` (jako root); gdy to zawiedzie, replika zostaje zainstalowana,
+  polecenie ostrzega i kończy się rc 1. `--beep-status` czyta mikser karty taki, jaki jest teraz
+  (Master i Speaker powyżej 0% i niewyciszone; UNVERIFIED, gdy nie da się go odczytać), a zapisany
+  mikser innej karty uznaje za brak ustawienia, którego `--enable-beep` nie rusza; po `--enable-beep`
+  gotowość jest czytana ponownie, zanim replika powie, że pisk jest ustawiony.
 - **Pierwsza kopia, która się nie zmieści, jest odrzucana.** Przed zapisem brama sumuje źródła, które
   nie mają jeszcze kopii na nośniku (`zfs used` na źródle) i porównuje z wolnym miejscem; gdy go
   brakuje, odmawia z rc 2 (alert) i eksportuje dysk. Liczba, której nie da się odczytać, pomija
@@ -289,7 +296,14 @@ pulę, zwykle na dysk, który się wypina. Każdy przebieg jest objęty klamrą 
   gdy kopia trwa.
 - **Scrub i zawieszona kopia.** Po dobrej kopii brama robi scrub nośnika, którego ostatni scrub ma
   30 dni lub więcej, a eksport czeka na jego koniec (`MEDIA_SCRUB_WAIT`, domyślnie 0 = bez limitu
-  czasu; liczba sekund przywraca limit). `scrub-media NAZWA` robi to na żądanie.
+  czasu; liczba sekund przywraca limit). Scrub niedokończony na dysku też jest wtedy wznawiany.
+  Gdy eksport czeka, log zadania (od razu), `status`, monitor wieku i F6 mówią „the copy ended
+  HH:MM; the disk is being scrubbed (NN% done) -- DO NOT UNPLUG” (F6: „kopia gotowa ..., trwa
+  scrub dysku -- NIE ODŁĄCZAJ”); przy zaimportowanym dysku monitor pokazuje trwający albo wstrzymany
+  scrub tego dysku; błąd albo nieudany ostatni scrub pozostaje ostrzeżeniem (WARNING), także gdy
+  trwa nowy. W czasie `scrub-media` `status` i monitor mówią „a scrub of this disk without a copy”,
+  a F6 nie pokazuje „kopia gotowa”.
+  `scrub-media NAZWA` robi to na żądanie.
   `stop-replica NAZWA --yes` zatrzymuje trwającą kopię zawieszonego dysku (TERM, po 10 s KILL);
   następny bieg wznawia. Monitor robi to sam po 6 h bez zapisanych bajtów (`ZFS_STALL_STOP=0`
   wyłącza). Szczegóły: [KOMENDY.md](KOMENDY.md).
@@ -502,6 +516,10 @@ dzięki czemu migawka jest spójna na poziomie systemu plików, a nie tylko spó
 (crash-consistent). Właściciel-gość jest wnioskowany z nazewnictwa datasetów Proxmoxa
 (`vm-<id>-disk-N`, `subvol-<id>-disk-N`); wszystko inne dostaje migawkę normalnie, bez próby
 zamrażania.
+Przy renderowaniu `gen-cron.sh` wymienia VM pod zamrażanym LOKALNYM źródłem, których konfiguracja
+(`/etc/pve/qemu-server/ID.conf`) nie ma `agent: 1` / `enabled=1`: przebieg nie mógłby ich zamrozić
+i zrobiłby migawkę spójną tylko po awarii, `_crash_` (rc 8), a z `,strict` żadnej. Czytana jest tylko konfiguracja; agenta, który nie
+odpowiada w gościu, nadal wykrywa przebieg. Źródło zdalne (ściągane) nie jest sprawdzane.
 
 | tryb | mechanizm | dotyczy |
 |---|---|---|
@@ -1178,7 +1196,9 @@ Zasady:
   `monitor` (= `monitor_warn monitor_crit`, dwa czasy: najpierw warn, potem crit).
   `<tier>.target_<field>` dotyczy tylko strony celu, a `<tier>.source_<field>` tylko strony
   źródła; zapis dla konkretnej strony wygrywa z zapisem ogólnym. `<tier>.target = no` lub
-  `<tier>.source = no` wyłącza szczebel po tej stronie.
+  `<tier>.source = no` wyłącza szczebel po tej stronie. Monitor szczebla czyta obie strony; źródło
+  z `passive = yes` jest z niego pominięte, gdy kopia relacji (`[prune:]`) monitoruje ten szczebel --
+  źródło ma tylko to, co zostawią inni (pvesr, krótka retencja źródła), więc liczy się wiek kopii.
 - `side` jest zawsze podawane, nigdy zgadywane: `side = target` dla kopii, `side = source` dla
   oryginałów. (Retencja źródła relacji lokalnej to `[prune:<ścieżka źródła>]` bez `@` i nadal jest
   to źródło.)
@@ -1469,6 +1489,11 @@ pośredniczący, mail próbny”) albo poleceniem `zfs-backup.sh mail`:
   przywraca je, gdy zawiedzie którykolwiek krok, `postfix check` albo przeładowanie, a potem wysyła
   mail próbny. Okno pokazuje, co postfix z nim zrobił: doręczył (linia z logu), serwer odrzucił
   (przyczyna i jedna rzecz do zmiany) albo mail czeka (przyczyna z kolejki).
+  Nowy relay najpierw wysyła ponownie maile czekające na starej trasie (`postqueue -f`), żeby mail
+  próbny nie był oceniany po ich starej przyczynie. `deploy.sh` sprawdza trasę przy każdym
+  uruchomieniu: bez relaya szuka serwera poczty odbiorcy (MX) i próbuje jego portu 25; gdy ten nie
+  odpowiada, mówi **MAIL WILL NOT LEAVE THIS HOST** (liczony problem, `--check-only` kończy się
+  niezerowo).
 - **Stan** i górny pasek: mail odrzucony (`status=bounced`) po ostatnim, który wyszedł, w ciągu
   24 godzin, albo mail czekający w kolejce ponad godzinę, daje na górnym pasku GUI czerwone
   **POCZTA NIE WYCHODZI (F10)** (`zfs-backup.sh mail health`: rc 0 dobrze, 1 nie wychodzi, 3 nie
@@ -1496,8 +1521,8 @@ jest `ZFS_ALERT_MODE`.**
 
 | Zmienna | Domyślnie | Znaczenie |
 |---|---|---|
-| `ZFS_ALERT_MODE` | `daily` | `daily` = kolejkuj każdy ALERT, jeden mail z podsumowaniem na host na dzień. **`immediate` = wysyłaj mailem każdy ALERT, gdy się pojawi** |
-| `ZFS_WARN_MODE` | `daily` | Ten sam wybór dla ustaleń na poziomie WARNING, ustawiany osobno |
+| `ZFS_ALERT_MODE` | `daily` | `daily` = kolejkuj każdy ALERT, jeden mail z podsumowaniem na host na dzień. **`immediate` = wysyłaj mailem każdy ALERT, gdy się pojawi**; trafia też do kolejki, więc statystyka biegów („Zdarzenia z okresu”) pokazuje go w obu trybach |
+| `ZFS_WARN_MODE` | `daily` | Ten sam wybór dla ustaleń na poziomie WARNING, ustawiany osobno (też kolejkowany w obu trybach) |
 | `ZFS_ALERT_EMAIL` | ustawiane przy wdrożeniu | Dokąd trafiają alerty; zmienia wszystkie skrypty naraz |
 | `ZFS_ALERT_COOLDOWN` | `14400` (4 h) | Tylko `immediate`: liczba sekund, zanim *ta sama* wiadomość może zostać wysłana ponownie. Ignorowane w `daily` (digest deduplikuje przez liczenie) |
 | `ZFS_ALERT_STATE_DIR` | `/var/lib/zfs-snapshot-all/notify-state` | Tylko `immediate`: gdzie leżą znaczniki czasu cooldownu |

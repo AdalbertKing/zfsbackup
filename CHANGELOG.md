@@ -6,6 +6,56 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.64] — 2026-12-15
+
+### The installer says what a production host lacks: beep, mail route, guest agent (REV-20261215-B22)
+
+- `add-replica` with `rotate_beep` on a host that cannot beep: the plan says what is missing and
+  `--install` runs `deploy.sh --enable-beep --yes`; when that fails the replica stays installed and
+  the verb ends with rc 1. New read-only `deploy.sh --beep-status`: it reads the card's mixer as it
+  is now (muted or unreadable = not set up) and a saved mixer of another card, which
+  `--enable-beep` refuses to touch; `add-replica` reads it again after the set-up.
+- An edit of an installed replica keeps `source` and `dst` when the call does not give them
+  (`add-replica NAME --schedule=...` was refused for want of `--source`).
+- `deploy.sh` checks the mail route at every run: with no relay and port 25 of the recipient's mail
+  server not answering it says MAIL WILL NOT LEAVE THIS HOST (a counted problem). A new relay
+  (`mail set`, `--smtp-relay`) first resends the mails waiting on the old route (`postqueue -f`).
+- `gen-cron.sh` names at render the VMs under a freezing local source whose config has no agent
+  enabled; the run could not freeze them (a `_crash_` snapshot, rc 8; with `,strict` none).
+- The replica window, after a disk is prepared in the slot, says the copy starts at its scheduled
+  time and the run on insert (if enabled) works from the next insertion.
+
+### The run statistics show alarms sent at once; a passive source is aged on its copy (REV-20261215-B21)
+
+- With `errors = immediate` (or `warnings = immediate`) a finding was mailed at once and never
+  queued, so the run statistics ("Zdarzenia z okresu") showed the warnings before a CRITICAL and
+  not the CRITICAL itself. It is now queued in both modes; the mode decides only when the mail goes
+  (the repeat cooldown of alerts still limits their mails).
+- A relation tier's monitor read the source and the copy and took the worse; a `passive = yes`
+  source keeps only what others leave there (pvesr, a short source retention) and raised CRITICAL
+  while the copy was complete. Such a source is now left out of the monitor when the relation's
+  copy (`[prune:]`) monitors that tier; without a monitored copy it stays monitored.
+
+### The copy that waits for the scrub of its disk says so (REV-20261214-B20)
+
+- After a good copy the export of the medium still waits for the scrub to end (#191, unchanged); while
+  it waits, the job's log gets one line at once, and `zfs-media-gate.sh status`, the age monitor
+  and F6 say "the copy ended HH:MM; the disk is being scrubbed (NN% done) -- DO NOT UNPLUG" (F6:
+  "kopia gotowa ..., trwa scrub dysku -- NIE ODŁĄCZAJ"). With the disk imported the age monitor shows
+  a scrub running or paused on that disk; an error or a failure of the last scrub stays a WARNING
+  while a new one runs. New gate verb `scrubwait` (read-only; used by `list-replicas`:
+  `scrub_wait_since`, `scrub_wait_pct`).
+- A scrub started by `scrub-media` (no copy) says "a scrub of this disk without a copy" in `status`
+  and the age monitor, which no longer calls it "a copy is running"; F6 shows no "kopia gotowa" for
+  it. A wait record with no GUID, of another disk, or whose waiter is gone is not read.
+
+### alsa-utils installed when a security update cannot be fetched (REV-20261214-B19)
+
+- `deploy.sh --enable-beep --yes`: when `apt-get install alsa-utils` fails (seen on Debian 11: the security
+  archive answered 404 for `libatopology2`), it refreshes the package lists and tries again, then installs
+  from the release's own packages (`-t <VERSION_CODENAME>` from `/etc/os-release`) with a warning; without a
+  codename it refuses as before.
+
 ## [1.0.63] — 2026-12-14
 
 ### The beep also through the sound card (REV-20261214-B17)

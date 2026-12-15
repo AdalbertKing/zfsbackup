@@ -9293,6 +9293,11 @@ replica_carry_installed() {
     REPLICA_CARRIED_E=0
     while IFS=$'\t' read -r _rck _rcv; do
         case "$_rck" in
+            # #R-CLI (a production host 2026-12-15): source and dst are kept too when not given --
+            # the help said "every option the call does not give is kept", and an edit of one field
+            # had to repeat all the sources.
+            source)       [ -n "${sources[*]:-}" ] || { IFS=',' read -ra sources <<< "$_rcv"; _rcn="$_rcn source"; } ;;
+            dst)          [ -n "${dst:-}" ] || { dst="$_rcv"; _rcn="$_rcn dst"; } ;;
             schedule)     _rcsched="$_rcv"; _rcg --schedule || { sched="$_rcv"; _rcn="$_rcn schedule"; } ;;
             passive)      [ "$_rcmode" = 1 ] && { _rclc=$(_rcbool passive "$_rcv") || exit 1; passive="$_rclc"; _rcn="$_rcn passive"; } ;;
             prefix)       [ "$_rcmode" = 1 ] && { pref="$_rcv"; _rcn="$_rcn prefix"; } ;;
@@ -9653,9 +9658,9 @@ cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [.
     done
     [ -n "$name" ] || die "usage: zfs-backup.sh add-replica NAME --source=DATASET [--source=DATASET2 ...] --dst=POOL/BASE [--schedule='10 * * * *'] [--fixed] [--install]"
     case "$name" in [-.]*|*[!A-Za-z0-9._-]*) die "add-replica: '$name' -- letters, digits, dot, dash, underscore only, not starting with a dot or dash (it names the medium and becomes the media gate's state file)" ;; esac
-    [ "${#sources[@]}" -gt 0 ] || die "add-replica: --source= names the dataset on THIS host to copy (repeat it for more than one)"
     REPLICA_CARRY_PAIRS=""
     [ "$replace" -eq 1 ] || replica_carry_installed
+    [ "${#sources[@]}" -gt 0 ] || die "add-replica: --source= names the dataset on THIS host to copy (repeat it for more than one)"
     # REV-20261214-B16: after the merge with the kept values -- nothing is dropped silently.
     [ -z "$rbeep" ] || [ -n "$rotate" ] || die "add-replica: --rotate-beep needs --rotate-every -- the beep belongs to the rotation check (give --rotate-every=7d, or --rotate-beep=no)"
     [ -z "$vacuum" ] || [ "$passive" -eq 1 ] || die "add-replica: --vacuum needs --passive -- the vacuum carries the source's own snapshot families and takes none of its own"
@@ -9969,6 +9974,18 @@ REPEOF
         done
         echo "      To list such copies later: zfs-backup.sh replica-orphans $name (nothing removes them; remove one by hand if it is not needed)."
     fi
+    # #R1 (a production host 2026-12-15): a beep the host cannot make is said in the plan, and
+    # --install sets it up (deploy.sh --enable-beep --yes) instead of failing at the first alarm.
+    local _bneed=0 _bwhy=""
+    if [ -n "$rbeep" ] && [ "$rbeep" != no ] && [ -f "$DEPLOY" ]; then
+        _bwhy=$(bash "$DEPLOY" --beep-status 2>&1) || _bneed=1
+    fi
+    if [ "$_bneed" = 1 ]; then
+        echo
+        echo "BEEP: rotate_beep = $rbeep, but the beep is not set up on this host:"
+        printf '%s\n' "$_bwhy" | sed 's/^/        /'
+        echo "      --install also runs: deploy.sh --enable-beep --yes (alsa-utils if missing, pcspkr at every boot; it beeps once)."
+    fi
     if [ "$do_install" -ne 1 ]; then
         echo
         echo "This is a plan only -- nothing was installed."
@@ -9984,6 +10001,18 @@ REPEOF
     ARI_PIN="$_pin" atomic_replace_and_install "$config" "$cand" \
         || die "add-replica: the install failed -- see above. The config and crontab were rolled back together."
     log "replica '$name' installed: $source -> $dst"
+    if [ "$_bneed" = 1 ]; then
+        # REV-20261215-B22 F1: success is what --beep-status reads AFTER the set-up (the mixer as it
+        # is now), not the set-up's rc -- it warns and returns 0 when the beep did not play.
+        if [ "$(id -u)" -eq 0 ] && bash "$DEPLOY" --enable-beep --yes && _bwhy=$(bash "$DEPLOY" --beep-status 2>&1); then
+            log "beep set up on this host (deploy.sh --enable-beep; --beep-status: ready)"
+        else
+            [ -z "$_bwhy" ] || printf '%s\n' "$_bwhy" | sed 's/^/         /' >&2
+            echo "WARNING: the replica is installed, but its beep is NOT set up -- the rotation check cannot beep." >&2
+            echo "         Run as root: $DEPLOY --enable-beep --yes" >&2
+            return 1
+        fi
+    fi
 }
 
 
@@ -10293,6 +10322,12 @@ cmd_list_replicas() {
         # F6 showed the last finished run instead.
         local rsince=""
         [ -x "$gate" ] && rsince=$("$gate" running "$pool" "$name" 2>&1 | sed -n 's/.* running since \(.*\) (pid .*/\1/p')
+        # #A3: the copy ended and its detach waits for the scrub of this disk (DO NOT UNPLUG).
+        local swait="" swpct="" _sw
+        if [ "$present" = here ] && [ -x "$gate" ] && _sw=$("$gate" scrubwait "$pool" "$name" 2>/dev/null); then
+            read -r swait swpct <<<"$_sw"
+            swait=$(date -d "@$swait" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
+        fi
         # U180: a disk of this pool just inserted, its copy waiting (run-replicas --on-insert
         # records the wait per device; the device's pool name by blkid, read-only).
         local insin="" _iwf _iwu _iwl
@@ -10359,8 +10394,8 @@ JSRC
             done <<ORPHEOF
 $_orph
 ORPHEOF
-            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","rotate_every":"%s","rotation_since":"%s","rotate_beep":"%s","orphans":[%s],"orphans_read":"%s"}' \
-                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$insin" "$wwhy" "$wguid" "$_held" "$ro" "$_rots" "$beep" "$_oarr" "$REPLICA_ORPHANS_READ"
+            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","scrub_wait_since":"%s","scrub_wait_pct":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","rotate_every":"%s","rotation_since":"%s","rotate_beep":"%s","orphans":[%s],"orphans_read":"%s"}' \
+                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$swait" "$swpct" "$insin" "$wwhy" "$wguid" "$_held" "$ro" "$_rots" "$beep" "$_oarr" "$REPLICA_ORPHANS_READ"
         else
             # #152 (pve1 2026-12-07): a replica with vacuum keeps its own retention, not "all"
             # of the collector's history; the column says so and the families follow below.
@@ -10810,7 +10845,7 @@ scrub_media_run() {
         echo "$(date '+%F %T') scrub-media '$name' END rc=2: no private run directory could be made -- nothing was done. DO NOT UNPLUG THE DISK."
         return 2
     fi
-    MEDIA_ATTACH_GUID_FILE="$run/guid" bash "$gate" attach "$pool" "$name" --dataset "$dst" ${guids:+--guids "$guids"}; a_rc=$?
+    MEDIA_RUN_KIND=scrub MEDIA_ATTACH_GUID_FILE="$run/guid" bash "$gate" attach "$pool" "$name" --dataset "$dst" ${guids:+--guids "$guids"}; a_rc=$?   # B20 r2: age says scrub, not copy
     if [ "$a_rc" -ne 0 ]; then
         rm -rf "$run"
         echo "$(date '+%F %T') scrub-media '$name' END rc=1: the medium '$pool' could not be attached (gate rc=$a_rc) -- nothing was done by this run (another run may hold the disk). DO NOT UNPLUG THE DISK."
@@ -19967,6 +20002,8 @@ cmd_mail() {
     fi
     if [ "$route" = 1 ] || [ -n "$n_to" ]; then
         to=$(settings_effective alerts.email); to="${to%%$'\t'*}"
+        # #R4: mails stuck on the old route go out over the new one before the probe looks.
+        if [ "$route" = 1 ]; then mail_queue_flush; fi
         command -v mail >/dev/null 2>&1 && { MAIL_PROBE_WAIT=30 alert_delivery_probe "$to" || rc=1; }
     fi
     return "$rc"

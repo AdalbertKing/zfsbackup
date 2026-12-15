@@ -233,12 +233,19 @@ another pool, usually a disk that gets unplugged. Every run is bracketed by `zfs
   the speaker (an HP EliteDesk: the PC speaker was silent, the codec loud). The mail line says
   "beep sent (sound card, PC speaker)" or one of them, "beep FAILED (...)", or that the host has no
   speaker. `deploy.sh --enable-beep` shows a plan and with `--yes`: for such a sound card installs
-  `alsa-utils` (when missing), saves the mixer once (`/etc/zfs-snapshot-all/beep-mixer-before.state`), sets Master
+  `alsa-utils` (when missing; a failed install refreshes the package lists and tries again, then the release's own packages, `-t <codename>`, with a warning), saves the mixer once (`/etc/zfs-snapshot-all/beep-mixer-before.state`), sets Master
   and Speaker to 100% unmuted, stores it for the boot (`alsactl store`) and plays the beep once; and
   loads the PC speaker module `pcspkr` (blacklisted on Proxmox VE 9, measured on the lab) now and at
   every boot (`/etc/modules-load.d/zfs-snapshot-all-beep.conf`). `--disable-beep` undoes both (the
   saved mixer goes back; `alsa-utils` stays), `--uninstall` removes the modules-load file when it is
   ours. A server with no speaker stays silent; the mail is the alarm.
+  `deploy.sh --beep-status` (read only) says whether the beep is set up here (rc 0) or what is missing
+  (rc 1). `add-replica` with `rotate_beep` asks it: the plan names what is missing, and `--install`
+  then runs `deploy.sh --enable-beep --yes` (as root); when that fails the replica stays installed,
+  the verb warns and ends with rc 1. `--beep-status` reads the card's mixer as it is now (Master and Speaker
+  above 0% and not muted; UNVERIFIED when it cannot be read); a saved mixer of another card counts
+  as not set up, and `--enable-beep` refuses to touch it. After `--enable-beep` the readiness is
+  read again before the replica says the beep is set up.
 - **A first copy that cannot fit is refused.** Before writing, the gate adds up the sources that have
   no copy on the medium yet (`zfs used` on the source) and compares that with the free space; when it
   is short it refuses with rc 2 (an alert) and exports the disk. A number that cannot be read skips
@@ -288,7 +295,13 @@ another pool, usually a disk that gets unplugged. Every run is bracketed by `zfs
   copy runs.
 - **Scrub and a stuck copy.** After a good copy the gate scrubs a medium whose last scrub is 30
   days old or older, and the export waits for the scrub to end (`MEDIA_SCRUB_WAIT`, default 0 = no
-  time limit; a number of seconds restores a limit). `scrub-media NAME` does it on demand.
+  time limit; a number of seconds restores a limit). A scrub left unfinished on the disk resumes
+  then too. While the export waits, the job's log (at once), `status`, the age monitor and F6 say
+  "the copy ended HH:MM; the disk is being scrubbed (NN% done) -- DO NOT UNPLUG" (F6: "copy done
+  ..., the disk is being scrubbed -- DO NOT UNPLUG"); with the disk
+  imported, the monitor shows a scrub running or paused on that disk; an error or a failure of the
+  last scrub stays a WARNING while a new one runs. `scrub-media NAME` does it on demand; meanwhile
+  `status` and the monitor say "a scrub of this disk without a copy", and F6 shows no "copy done" line.
   `stop-replica NAME --yes` stops the running copy of a hung disk (TERM, KILL after 10 s); the next
   run resumes. The monitor does the same by itself after 6 h with no bytes written
   (`ZFS_STALL_STOP=0` turns that off). Details: [COMMANDS.md](COMMANDS.md).
@@ -499,6 +512,10 @@ coarser tiers riding along. Use a single-tier `-m` prefix per job to avoid it.
 the snapshot is filesystem-consistent instead of merely crash-consistent. Guest ownership is
 inferred from the Proxmox dataset naming (`vm-<id>-disk-N`, `subvol-<id>-disk-N`); anything else is
 snapshotted as normal, with no attempt to quiesce.
+At render, `gen-cron.sh` names the VMs under a freezing LOCAL source whose config
+(`/etc/pve/qemu-server/ID.conf`) has no `agent: 1` / `enabled=1`: the run could not freeze them and
+would take a crash-consistent `_crash_` snapshot (rc 8), with `,strict` none. Only the config is read; an agent that does not
+answer inside the guest is still found by the run. A remote (pulled) source is not checked.
 
 | mode | mechanism | applies to |
 |---|---|---|
@@ -1163,7 +1180,9 @@ The rules:
   `monitor` (= `monitor_warn monitor_crit`, two durations: warn then crit). `<tier>.target_<field>`
   applies to the target side only and `<tier>.source_<field>` to the source side only; a
   side-specific spelling wins over the plain one. `<tier>.target = no` or `<tier>.source = no`
-  switches the tier off on that side.
+  switches the tier off on that side. A tier's monitor reads both sides; a `passive = yes` source
+  is left out of it when the relation's copy (`[prune:]`) monitors that tier -- the source keeps only
+  what others leave there (pvesr, a short source retention), so the age is the copy's.
 - `side` is always stated, never guessed: `side = target` for the copies, `side = source` for the
   originals. (A local relation's source retention is a `[prune:<source path>]` with no `@`, and
   it is still the source.)
@@ -1451,6 +1470,10 @@ test mail"), or with `zfs-backup.sh mail`:
   them back if any step, `postfix check` or the reload fails, and then sends a test mail. The window
   shows what postfix did with it: delivered (the log line), refused (the server's reason and the one
   thing to change), or still waiting (the reason from the queue).
+  A new relay first sends again the mails waiting on the old route (`postqueue -f`), so the test
+  mail is not judged by their old reason. `deploy.sh` checks the route at every run: with no relay
+  it finds the recipient's mail server (MX) and tries its port 25; when that does not answer it says
+  **MAIL WILL NOT LEAVE THIS HOST** (a counted problem, `--check-only` ends non-zero).
 - **State** and the top bar: a mail refused (`status=bounced`) since the last one that got out, in
   the last 24 hours, or a mail waiting in the queue over an hour, puts a red
   **MAIL IS NOT GETTING OUT (F10)** (Polish GUI: POCZTA NIE WYCHODZI) on the GUI's top bar (`zfs-backup.sh mail health`: rc 0 fine, 1 not
@@ -1478,8 +1501,8 @@ change.**
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ZFS_ALERT_MODE` | `daily` | `daily` = queue every ALERT, one summary mail per host per day. **`immediate` = mail each ALERT as it happens** |
-| `ZFS_WARN_MODE` | `daily` | The same choice for WARNING-tier findings, set separately |
+| `ZFS_ALERT_MODE` | `daily` | `daily` = queue every ALERT, one summary mail per host per day. **`immediate` = mail each ALERT as it happens**; it is queued too, so the run statistics ("Zdarzenia z okresu") list it in both modes |
+| `ZFS_WARN_MODE` | `daily` | The same choice for WARNING-tier findings, set separately (queued in both modes as well) |
 | `ZFS_ALERT_EMAIL` | set at deploy time | Where alerts go; changes all the scripts at once |
 | `ZFS_ALERT_COOLDOWN` | `14400` (4 h) | `immediate` only: seconds before the *same* message may mail again. Ignored in `daily` (the digest de-duplicates by counting) |
 | `ZFS_ALERT_STATE_DIR` | `/var/lib/zfs-snapshot-all/notify-state` | `immediate` only: where the cooldown timestamps live |

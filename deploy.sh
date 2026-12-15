@@ -389,6 +389,7 @@ RESUME_UPDATES=0
 HOLD_UPDATES=0
 ENABLE_BEEP=0   # REV-20261214-B16
 DISABLE_BEEP=0
+BEEP_STATUS=0    # #R1: read-only readiness of the beep, for add-replica
 # Where an unpacked package lives while it is being checked. Global so the
 # EXIT trap can still see it; see do_join.
 JOIN_WORKDIR=""
@@ -518,6 +519,7 @@ while [ "$#" -gt 0 ]; do
         --hold-updates)    HOLD_UPDATES=1; shift ;;
         --enable-beep)     ENABLE_BEEP=1; shift ;;   # REV-20261214-B16
         --disable-beep)    DISABLE_BEEP=1; shift ;;  # REV-20261214-B16
+        --beep-status)     BEEP_STATUS=1; shift ;;   # #R1
         --allow-quiesce) ALLOW_QUIESCE=1; shift ;;
         --add-quiesce)   ALLOW_QUIESCE=1; QUIESCE_MERGE=1; shift ;;
         --revoke-quiesce=*) REVOKE_QUIESCE_ACCOUNT="${1#*=}"; shift ;;
@@ -813,6 +815,7 @@ Updating this checkout, and undoing an update:
                           own hourly pull too (/etc/zfs-snapshot-all/update-hold).
   --enable-beep           make rotate_beep audible: a sound card with an internal speaker (alsa-utils, mixer 100%, kept at boot) and the PC speaker (pcspkr, now and at every boot); plan first, --yes to do it
   --disable-beep          undo --enable-beep (the mixer saved before goes back; alsa-utils stays)
+  --beep-status           read only: is the beep set up here (rc 0), or what is missing (rc 1)
 
                           These three also live in update-control.sh, deployed
                           OUTSIDE the checkout for the obvious reason: a
@@ -2708,6 +2711,31 @@ beep_card() {
 }
 beep_mixer_save() { printf '%s' "${BEEP_MIXER_SAVE:-/etc/zfs-snapshot-all/beep-mixer-before.state}"; }
 beep_alsa_tools() { command -v amixer >/dev/null 2>&1 && command -v alsactl >/dev/null 2>&1 && command -v aplay >/dev/null 2>&1; }
+# REV-20261214-B19: on two production bullseye hosts (2026-12-14) the security archive answered
+# 404 for libatopology2's update, so the install failed. Then: the package lists refreshed and once
+# more; then the release's own packages (-t <VERSION_CODENAME>, read from os-release as text): the
+# library at the release's version instead of the security update that cannot be fetched -- said
+# with a warning. No codename: no guess, the refusal stands. Nothing else is changed before it.
+beep_install_alsa() {
+    local o c
+    o="$(DEBIAN_FRONTEND=noninteractive apt-get install -y alsa-utils 2>&1)" && return 0
+    log "apt-get install alsa-utils failed ($(printf '%s' "$o" | tail -1)) -- refreshing the package lists, trying again"
+    # a repository that refuses (pve-enterprise without a subscription: 401) makes update nonzero;
+    # the others are still refreshed, so its rc decides nothing
+    DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1
+    o="$(DEBIAN_FRONTEND=noninteractive apt-get install -y alsa-utils 2>&1)" && return 0
+    c="$(sed -n 's/^VERSION_CODENAME=//p' "${BEEP_OS_RELEASE:-/etc/os-release}" 2>/dev/null | head -1 | tr -d '"')"
+    case "$c" in
+        ''|*[!a-z]*) ;;
+        *)
+            warn "apt-get install alsa-utils failed again ($(printf '%s' "$o" | tail -1)) -- trying the '$c' release's own packages (-t $c)"
+            if o="$(DEBIAN_FRONTEND=noninteractive apt-get install -y -t "$c" alsa-utils 2>&1)"; then
+                warn "alsa-utils installed from the '$c' release itself (-t $c): a library whose security update could not be fetched is at the release's version"
+                return 0
+            fi ;;
+    esac
+    die "apt-get install alsa-utils failed: $(printf '%s' "$o" | tail -1) -- install alsa-utils by hand and run again"
+}
 # Twin of zfs-media-gate.sh beep_pcm: three 0.3 s tones of 1 kHz, 48 kHz mono S16_LE.
 beep_pcm() {
     perl -e '$r = 48000; for (1 .. 3) { print pack("s<*", map { int(32000 * sin(6.2831853 * 1000 * $_ / $r)) } 0 .. 14399), pack("s<*", (0) x 9600) }'
@@ -2723,11 +2751,34 @@ beep_save_state() {
     else echo partial; fi
 }
 beep_card_id() { local i; i="$(head -1 "${BEEP_ASOUND:-/proc/asound}/card$1/id" 2>/dev/null)"; [ -n "$i" ] && printf '%s' "$i"; }
+# REV-20261215-B22 F1: the mixer of <card> as it is now. rc 0 = Master and Speaker, where the card
+# has them, play: every Playback line with a level is above 0% and none says [off]. rc 1 and the
+# reason on stdout otherwise -- also when neither control can be read (UNVERIFIED, never "ready").
+beep_mixer_ready() {   # <card>
+    local c o lines read=0 bad=""
+    for c in Master Speaker; do
+        o="$(amixer -c "$1" sget "$c" 2>/dev/null)" || continue
+        lines="$(printf '%s\n' "$o" | grep 'Playback' | grep '\[[0-9]*%\]')"
+        [ -n "$lines" ] || continue
+        read=1
+        case "$lines" in *'[off]'*|*'[0%]'*)
+            bad="${bad:+$bad, }$c muted or at 0%" ;;
+        esac
+    done
+    [ "$read" = 1 ] || { echo "mixer UNVERIFIED: neither Master nor Speaker could be read (amixer -c $1)"; return 1; }
+    [ -z "$bad" ] || { echo "mixer: $bad (deploy.sh --enable-beep --yes sets them)"; return 1; }
+    return 0
+}
 # Preflight for --yes, before anything changes (REV-20261214-B17 r2 F2): refusals first.
 beep_card_preflight() {   # <card>
     [ "$(beep_save_state)" = partial ] \
         && die "$(beep_mixer_save) is incomplete (no card id, or empty: an earlier save broke) -- check it and remove it by hand"
     beep_card_id "$1" >/dev/null || die "cannot read the id of sound card $1 (${BEEP_ASOUND:-/proc/asound}/card$1/id)"
+    # REV-20261215-B22 F1 (B17 note): the save is the only copy of another card's mixer -- never
+    # kept as if it were this card's, never overwritten (add-replica now runs this unattended).
+    if [ "$(beep_save_state)" = ok ] && [ "$(head -1 "$(beep_mixer_save).card")" != "$(beep_card_id "$1")" ]; then
+        die "$(beep_mixer_save) holds the mixer of sound card '$(head -1 "$(beep_mixer_save).card")', not of '$(beep_card_id "$1")' (card $1) -- nothing changed; restore it there (--disable-beep) or remove it by hand"
+    fi
     return 0
 }
 beep_enable_card() {   # <card>
@@ -2735,8 +2786,7 @@ beep_enable_card() {   # <card>
     s="$(beep_mixer_save)"
     id="$(beep_card_id "$n")"
     if ! beep_alsa_tools; then
-        o="$(DEBIAN_FRONTEND=noninteractive apt-get install -y alsa-utils 2>&1)" \
-            || die "apt-get install alsa-utils failed: $(printf '%s' "$o" | tail -1) -- install alsa-utils by hand and run again"
+        beep_install_alsa
         beep_alsa_tools || die "alsa-utils installed, yet amixer/alsactl/aplay are not in PATH -- install alsa-utils by hand and run again"
         log "installed alsa-utils"
     fi
@@ -2759,6 +2809,35 @@ beep_enable_card() {   # <card>
     fi
 }
 
+# #R1 (a production host 2026-12-15): add-replica --rotate-beep installed a beep the host could
+# not make (no aplay, pcspkr not kept for the boot) and nothing said so until the first alarm.
+# Read only: rc 0 = what --enable-beep sets up is there; rc 1 = one line per thing missing.
+do_beep_status() {
+    local f want card miss=""
+    f="$(beep_file_path)"
+    want="$(printf '%s\npcspkr\n' "$BEEP_HEADER")"
+    card="$(beep_card)" || card=""
+    if [ -n "$card" ]; then
+        if ! beep_alsa_tools; then
+            miss="${miss}sound card $card: alsa-utils missing (amixer, alsactl, aplay)\n"
+        else
+            # REV-20261215-B22 F1: what plays is the mixer NOW, not the save of it.
+            local why; why="$(beep_mixer_ready "$card")" || miss="${miss}sound card $card: $why\n"
+        fi
+        case "$(beep_save_state)" in
+            ok) [ "$(head -1 "$(beep_mixer_save).card" 2>/dev/null)" = "$(beep_card_id "$card")" ] \
+                    || miss="${miss}sound card $card: the saved mixer ($(beep_mixer_save)) belongs to card '$(head -1 "$(beep_mixer_save).card" 2>/dev/null)', not '$(beep_card_id "$card")'\n" ;;
+            *) miss="${miss}sound card $card: its mixer was never set up by --enable-beep\n" ;;
+        esac
+    fi
+    if [ ! -e "$f" ] || [ -L "$f" ] || [ "$(cat "$f" 2>/dev/null)" != "$want" ]; then
+        miss="${miss}$f: absent or not ours (pcspkr not loaded at boot)\n"
+    fi
+    [ -n "$card" ] || beep_present || miss="${miss}PC speaker: not present now, and no sound card with an internal speaker\n"
+    if [ -n "$miss" ]; then printf '%b' "$miss"; return 1; fi
+    echo "the beep is set up on this host"
+    return 0
+}
 do_enable_beep() {
     local f want have mp card
     f="$(beep_file_path)"
@@ -3212,6 +3291,7 @@ if [ "$HOLD_UPDATES" -eq 1 ]; then exec_deployed_update_control --hold-updates; 
 if [ "$ENABLE_BEEP" -eq 1 ] && [ "$DISABLE_BEEP" -eq 1 ]; then die "--enable-beep and --disable-beep exclude each other"; fi
 if [ "$ENABLE_BEEP" -eq 1 ]; then do_enable_beep; exit $?; fi
 if [ "$DISABLE_BEEP" -eq 1 ]; then do_disable_beep; exit $?; fi
+if [ "$BEEP_STATUS" -eq 1 ]; then do_beep_status; exit $?; fi
 
 # ==============================================================================
 # RESTORE GRANT -- the fact on THIS machine that lets a collector overwrite it
@@ -6253,6 +6333,8 @@ if [ -n "$SMTP_RELAY" ]; then
             warn "  this host's mail goes through $(mta_name): a run $NOCHECK_HINT would refuse --smtp-relay (it configures postfix and does not replace another MTA)"
         fi
     elif smtp_relay_setup; then
+        # #R4: mails stuck on the old route go out over the new one before the test mail.
+        mail_queue_flush
         # A new route is exactly what the test mail is for, set up or not.
         SEND_TEST_MAIL=1
         MAIL_PROBE_WAIT=20
@@ -6261,6 +6343,8 @@ fi
 SMTP_PASSWORD=""
 
 alert_delivery_verdict || true
+# #R2: with no relay, can mail reach the recipient's server on port 25 at all (every run, warn counts).
+mail_direct_route_check "$(mail_effective_recipient)" || true
 
 # THE INSTALLATION IN EVERY MAIL (owner 2026-11-25, a hundred collectors): --site writes
 # alerts.site; without one, the host's full name alone tells the firms apart, and the run
