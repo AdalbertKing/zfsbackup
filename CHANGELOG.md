@@ -6,6 +6,41 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.67] — 2026-12-16
+
+### The growth guard checks known causes before it alarms (REV-20261216-B28)
+
+- `hostscripts/growth-known.tsv` lists known causes of false alarms. It ships with the package
+  and is changed by a release. The first entry is Windows Update (events 19/43/44), with a cap of
+  4096 MiB and at least 40% new data in the increment: on a Windows 11 guest these events come
+  several times a day (Store apps, Defender definitions), so alone they prove nothing.
+- A suspicious increment on a local zvol that is a disk of a Windows VM running on the host
+  (checked with `qm config` and `pvesm path`): the guard reads
+  the guest's event log for the two snapshots' window through the QEMU agent (`qm guest exec`).
+  If a cause is proved and the increment is under its cap, no mail is sent; a log line and
+  `/var/lib/zfs-snapshot-all/growth-guard/known` record it. Otherwise the alarm goes out as
+  before, and says what was checked. A replica on a collector and a remote entry are not
+  checked yet. The guest's answer counts only as one complete JSON document from a command
+  that ended with code 0, read by `python3`; any other answer, or no `python3`, keeps the alarm.
+- `zfs-backup.sh growth-known list | add | remove | diagnose`. `add` takes effect on this host at once
+  (`/etc/zfs-snapshot-all/growth-known.local.tsv`) and prints the line to report for the
+  repository file. `remove` takes only local entries. `diagnose` shows a pair's window, each
+  cause's verdict and the guest's events, and changes nothing.
+- A known cause may name the least share of new data in the increment (`--min-new`, the 6th
+  column). A local entry expires (`--expires`, by default 30 days).
+- The growth guard keeps the features of each judged pair of at least `min_mib` in
+  `/var/lib/zfs-snapshot-all/growth-guard/pairs.tsv`, to build signatures later. Nothing reads
+  them yet.
+
+### The Runs tab of a replica names the disk of each run (REV-20261216-B27)
+
+- The media gate logs `medium '<pool>' for '<label>': disk ID <guid> accepted` when attach
+  accepts a disk. `job-stats --json --runs` adds `disk` to each run: the ID from that line when
+  it falls inside the run (empty otherwise; a run with no disk, and runs logged before this
+  version, have none).
+- F6, Przebiegi / Runs: a new Dysk / Disk column, with the disk named as in the replica's disk list
+  (model and the last 4 characters of the serial; `disk …NNNN` with no record; `-` with no ID).
+
 ## [1.0.66] — 2026-12-16
 
 ### Each disk of a removable replica has its own record (REV-20261216-B26)

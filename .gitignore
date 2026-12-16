@@ -44,6 +44,7 @@
 !/hostscripts/capacity-guard.sh
 !/hostscripts/check-pool-capacity.sh
 !/hostscripts/growth-guard.sh
+!/hostscripts/growth-known.tsv
 !/hostscripts/notify-fail.sh
 !/hostscripts/notify-warn.sh
 !/install.sh
