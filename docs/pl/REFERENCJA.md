@@ -1561,7 +1561,10 @@ zmieniany wydaniem, razem z własnym plikiem hosta `/etc/zfs-snapshot-all/growth
 (pisze go `growth-known add`, niżej). Strażnik może alarmować o lokalnym zvolu `vm-<id>-disk-<n>`, który
 jest dyskiem VM z Windows działającej na tym hoście (`qm config` i `pvesm path`). Przed takim alarmem czyta dziennik zdarzeń gościa w oknie
 pary migawek, przez agenta QEMU (`qm guest exec`, tylko odczyt). Każda linia pliku to jedno
-sprawdzenie, np. zdarzenia Windows Update 19/43/44. Takie zdarzenie w oknie to zbieżność w
+sprawdzenie: `win-event` (któreś z podanych zdarzeń jednego dziennika i dostawcy) albo
+`win-update-kb` (instalacja Windows Update, zdarzenie 19, z numerem KB w tytule, bez podanych
+usług i KB; dostarczany `win-update` pomija aplikacje ze Sklepu i trzy częste drobne aktualizacje:
+definicje Defendera, narzędzie do usuwania złośliwego oprogramowania, platformę Defendera). Takie zdarzenie w oknie to zbieżność w
 czasie, nie dowód, co zapisało dane; liczy się tylko z zakończonego polecenia gościa z kodem 0,
 a jego odpowiedź czyta `python3` jako jeden pełny dokument JSON (bez `python3` nic nie jest
 potwierdzone).
@@ -1574,14 +1577,36 @@ na prawdziwym ataku. Przy mniejszym udziale albo bez pomiaru gościa się nie py
 alarm idzie jak dotąd. Jego linia mówi, co sprawdzono i czemu niczego to nie dowiodło. Możliwe
 powody: brak agenta, brak zdarzenia, ponad pułap, za mało nowych danych, brak pomiaru nowych danych, nie Windows, VM nie
 działa tutaj, to nie dysk tej VM, wygasły wpis lokalny, zła linia, brak pliku lub plik
-niezaufany. Replika na kolektorze (nie jest dyskiem żadnej tutejszej VM) i zdalny wpis nie są
-sprawdzane. `--plan` pokazuje to samo.
+niezaufany. Zdalny wpis (relacja „tylko migawki na źródle”) nie jest sprawdzany. `--plan`
+pokazuje to samo.
+
+Replikę na kolektorze (zvol `vm-<id>-disk-<n>`, który nie jest tu dyskiem żadnej VM) ocenia jej
+źródło (REV-20261216-B30). W każdym biegu, z configiem albo bez, strażnik hosta ocenia dyski
+swoich działających VM z Windows. Bierze każdą parę migawek zakończoną w ostatnich 2 dniach:
+`small` (poniżej `min_mib`), `known:<id>` (potwierdzona przyczyna, z jej pułapem i najmniejszym
+udziałem nowych danych) albo `none`. Nie wysyła przy tym alarmu (błąd oceny trafia do maila
+o błędach strażnika). Wyniki zapisuje w
+`/var/lib/zfs-growth-verdicts/verdicts.tsv` (katalog roota 0755, plik 0644, 8 dni, pierwsza
+linia `# ran <epoka>`). Dzieje się to tylko przy `[growth] alert = on`: przy `off` strażnik nic
+nie robi, więc źródło nie pisze werdyktów.
+Dla gorącej pary repliki kolektor czyta ten plik przez `zfs-backup.sh growth-verdicts DATASET`.
+Ten czasownik używa aktywnej relacji, która zarządza datasetem, oraz konta i klucza tej relacji; bez roota
+na źródle. GUID migawki przechodzi przez send/receive, więc para to łańcuch par źródła między
+jej dwoma GUID-ami. Para nie dostaje maila, gdy:
+- każde ogniwo łańcucha jest `small` albo `known`, a co najmniej jedno jest `known`;
+- przyrost tutaj jest poniżej najmniejszego pułapu;
+- udział nowych danych tutaj wynosi co najmniej największy `min_new_pct`.
+
+W przeciwnym razie idzie alarm, a jego linia podaje powód: `werdykt źródła: ...` albo
+`brak werdyktu źródła: ...`. Gdy źródło nie ma jeszcze werdyktu i nie biegło od końcowej
+migawki, para czeka jeden bieg (`growth-guard/defer`), potem idzie alarm; para, której końcowa
+migawka ma ponad 2 dni, alarmuje od razu. Dwie linie dla jednej migawki końcowej psują plik źródła.
 
 Każda oceniona para o przyroście co najmniej `min_mib` dopisuje jedną linię do
 `/var/lib/zfs-snapshot-all/growth-guard/pairs.tsv` (zostaje ostatnie 20000). Kolumny: bieg
 (epoka, wspólna dla jednego biegu), dataset, migawka, początek i koniec okna, L, C, tempo,
 mediana tempa, zmiana danych logicznych (`-` bez pomiaru), werdykt (`ok`, `alarm`,
-`znana:<id>`) i uwaga. To cechy procesu, który zrobił przyrost, zbierane pod przyszłe
+`znana:<id>`, `czeka`) i uwaga. To cechy procesu, który zrobił przyrost, zbierane pod przyszłe
 sygnatury. Na razie nic ich nie czyta. `--plan` niczego tu nie pisze.
 
 `zfs-backup.sh growth-known` obsługuje przyczyny na hoście, ręcznie albo przez agenta:
