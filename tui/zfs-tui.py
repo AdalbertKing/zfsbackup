@@ -264,6 +264,75 @@ def medium_usage_pct(r):
     return u"%d%%" % (alloc * 100 // size) if size > 0 else u""
 
 
+def disk_short(d):
+    """#S3 (wlasciciel 2026-12-16, decyzja 1): dysk repliki po modelu i 4 ostatnich znakach
+    numeru seryjnego; bez rekordu -- 4 ostatnie cyfry ID puli."""
+    m, s = (d.get("model") or u"").strip(), (d.get("serial") or u"").strip()
+    if m or s:
+        return (m + (u" …" + s[-4:] if s else u"")).strip()
+    return _(u"dysk …%s") % (d.get("guid") or u"?")[-4:]
+
+
+def ep_show(e):
+    try:
+        return dshow(time.strftime("%Y-%m-%d %H:%M", time.localtime(int(e))))
+    except (TypeError, ValueError):
+        return u""
+
+
+def replica_disk_here(r):
+    """Rekord dysku, ktory jest teraz w slocie (list-replicas here_guid), albo None."""
+    g = r.get("here_guid") or u""
+    return next((d for d in (r.get("disks") or []) if g and d.get("guid") == g), None)
+
+
+def replica_done_cell(r):
+    """#S3 pkt 1: Wykonana = ostatnia kopia NA WLOZONYM dysku; bez dysku -- najnowsza z dyskow
+    repliki z nazwa dysku (decyzja 3). Bez rekordow dyskow: jak dotad (.current repliki)."""
+    disks = r.get("disks") or []
+    if disks:
+        d = replica_disk_here(r)
+        if d is not None:
+            return ep_show(d.get("current")) or _(u"brak na tym dysku")
+        known = [x for x in disks if isinstance(x.get("current"), int)]
+        if known:
+            b = max(known, key=lambda x: x["current"])
+            return u"%s (%s)" % (ep_show(b["current"]), disk_short(b))
+    return dshow((r.get("last_current") or _(u"brak"))[:16])
+
+
+def disk_num(v):
+    """Liczba z rekordu dysku albo None (brak, null, nie-liczba, ujemna)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def replica_disk_rows(r, ch):
+    """#S3 pkt 2: jeden wiersz na dysk (kolejnosc media_guids), znacznik przy wlozonym."""
+    here = replica_disk_here(r)
+    mark = u"> " if ch.ascii else u"► "
+    out = []
+    for d in r.get("disks") or []:
+        # najwazniejsze najpierw; detail_kv zawija wartosc pod klucz
+        bits = [_(u"kopia %s") % (ep_show(d.get("current")) or u"-")]
+        # B26 F1: brak klucza (null) to "nie wiadomo", nie zero -- procent tylko
+        # gdy rozmiar i zajetosc sa znane
+        sz, al = disk_num(d.get("size")), disk_num(d.get("alloc"))
+        if sz and al is not None:
+            bits.append(_(u"zajęte %d%% z %s") % (al * 100 // sz, human_bytes(sz)))
+        elif sz:
+            bits.append(_(u"zajęte ? z %s") % human_bytes(sz))
+        bits.append(_(u"podłączony %s; migawka %s") % (ep_show(d.get("seen")) or u"-", ep_show(d.get("newest")) or u"-"))
+        bits.append(_(u"ID puli %s") % (d.get("guid") or u"?"))
+        out.append(((mark if d is here else u"  ") + disk_short(d), u"; ".join(bits)))
+    return out
+
+
 def medium_usage_words(r):
     pct = medium_usage_pct(r)
     if not pct:
@@ -297,6 +366,9 @@ def media_state_line(r, st):
         return u"%s -- %s%s" % (_(st[0]), _(u"kopia trwa od %s") % dshow(r["running_since"]), (u", " + u) if u else u"")
     if r.get("present") in ("available", "here"):
         lc = r.get("last_current") or ""
+        _dh = replica_disk_here(r)
+        if _dh is not None:   # #S3: kopia NA TYM dysku, nie ostatnia kopia repliki na ktorymkolwiek
+            lc = ep_show(_dh.get("current"))
         u = medium_usage_words(r)
         return u"%s -- %s%s" % (_(st[0]), (_(u"pełna kopia z %s") % dshow(lc)) if lc else _(u"brak kopii"),
                                 (u", " + u) if u else u"")
@@ -2635,7 +2707,7 @@ def build_runs(data, jobrows, now, show_done=True, grouped=False, past_h=PRZ_PAS
             if run_folds(it0) and len(okr) > 1:
                 fold = dict(okr[-1])
                 fold.update({"fold_n": len(okr), "fold_from": okr[0]["at"],
-                             "fold_bad": len([r for r in mine if r.get("rc") not in (0, 75, -1, None)])})
+                             "fold_bad": len([r for r in mine if r.get("rc") not in (0, 75, -4, -1, None)])})
                 mine = [r for r in mine if r.get("rc") != 0] + [fold]
                 mine.sort(key=lambda r: r["at"])
             out += mine
@@ -2672,7 +2744,7 @@ def build_runs(data, jobrows, now, show_done=True, grouped=False, past_h=PRZ_PAS
     for nm in names:
         mine = sorted([r for r in out if r["name"] == nm], key=key)
         flat = [q for r in mine for q in (r.get("agg") or [r])]
-        bad = any(r["past"] and r.get("rc") not in (0, 75, -1, None) and not any(
+        bad = any(r["past"] and r.get("rc") not in (0, 75, -4, -1, None) and not any(
             q["past"] and q["at"] > r["at"] and q.get("rc") == 0 and q["item"] is r["item"] for q in flat) for r in flat)
         res.append({"kind": "grp", "name": nm, "bad": bad, "item": mine[0]["item"]})
         res += insert_now(runs_open(mine, opened), now, show_done)
@@ -2681,12 +2753,12 @@ def build_runs(data, jobrows, now, show_done=True, grouped=False, past_h=PRZ_PAS
 
 def run_rank(rc):
     """Najgorszy wynik wiersza zbiorczego: blad > przerwany > biegnie > pominiety > OK."""
-    return {0: 0, 75: 1, None: 2, -1: 3, -2: 4}.get(rc, 5)
+    return {0: 0, 75: 1, -4: 1, None: 2, -1: 3, -2: 4}.get(rc, 5)
 
 
 def run_failed(r):
     # #185: rc 8 (bez zamrozenia) to ostrzezenie, nie blad -- jak w mailu i job-stats
-    return bool(r.get("past")) and r.get("rc") not in (0, 8, 75, -1, None)
+    return bool(r.get("past")) and r.get("rc") not in (0, 8, 75, -4, -1, None)
 
 
 def run_dataset(j):
@@ -2977,6 +3049,10 @@ def run_result(r):
         return u"OK"
     if rc == 75:
         return _(u"pominięty")
+    if rc == -4:
+        # #S3 (Salamon 2026-12-15): bieg repliki bez dysku w slocie -- silnik konczy rc 0
+        # (nic nie alarmuje), job-stats rozpoznaje go po linii bramy; to nie jest kopia.
+        return _(u"brak dysku")
     if rc == -1:
         return _(u"trwa")
     if rc == -2:
@@ -3261,7 +3337,15 @@ def rep_children(tab, r, data, now, ch, jobrows=None):
             continue
         czas = fmt_dur(x["end"] - x["start"]) if x.get("past") and x.get("start") and x.get("end") else u"-"
         rb = replica_run_bytes(x, r, data)
-        items.append({"cells": [run_when(x["at"]), run_result(x), czas, hbytes_short(rb) if rb is not None else u"-"],
+        sent = hbytes_short(rb) if rb is not None else u"-"
+        if run_running(x) and x.get("start"):
+            # Wlasciciel 2026-12-15 (Salamon, kopia na drugi dysk): u gory procenty, tu "-" i "-".
+            # Jak F2 (U193): Czas = ile juz trwa, Przeslane = ile przyszlo i jak szybko.
+            czas = fmt_dur(max(0, now - x["start"]))
+            live = run_live(x, data)
+            if live is not None:
+                sent = hbytes_short(live[0]) + ((u" · %s/s" % hbytes_short(live[1])) if live[1] > 0 else u"")
+        items.append({"cells": [run_when(x["at"]), run_result(x), czas, sent],
                       "pairs": run_pairs(x, now, ch), "title": _(u"%s -- przebieg") % r.get("name")})
     return {"heads": [_(u"Kiedy"), _(u"Wynik"), _(u"Czas"), _(u"Przesłane")], "items": items, "prio": [0, 1, 3, 2],
             "empty": _(u"brak przebiegów tej repliki w oknie %dh wstecz i %dh naprzód (dysku nie było albo nie ma harmonogramu)")
@@ -4987,8 +5071,26 @@ def replica_stats_row(data, name):
     want = u"replica copy (%s)" % name
     for x in (data.stats or {}).get("jobs", []):
         if x.get("label") == want:
-            return x
+            return replica_absent_last(x, (data.stats or {}).get("runs") or [], want)
     return None
+
+
+def replica_absent_last(srow, runs, label):
+    """#S3 (Salamon 2026-12-15): "Ostatni przebieg 22:04 OK" mowil o biegu bez dysku. Liczby
+    zdrowia (job-stats jobs) sa blizniakiem maila i tego nie wiedza; lista biegow (--runs) wie
+    (rc -4). Gdy najnowszy bieg tej repliki to brak dysku z ta sama minuta co last_at:
+    last_rc = -4, a last_copy = koniec najnowszego biegu z rc 0 w oknie (albo brak)."""
+    mine = sorted([x for x in runs if x.get("label") == label and x.get("end")], key=lambda x: x["end"])
+    if not mine or mine[-1].get("rc") != -4:
+        return srow
+    end = mine[-1]["end"]
+    if (srow.get("last_at") or u"") != end[:10] + u" " + end[11:16]:
+        return srow
+    out = dict(srow)
+    out["last_rc"] = -4
+    ok = [x for x in mine if x.get("rc") == 0]
+    out["last_copy"] = (ok[-1]["end"][:10] + u" " + ok[-1]["end"][11:16]) if ok else u""
+    return out
 
 
 def calls_words(runs, fails, warns):
@@ -5007,6 +5109,8 @@ def rc_word(rc):
         return u"OK"
     if str(rc) == "75":
         return _(u"pominięty")
+    if str(rc) == "-4":
+        return _(u"brak dysku")
     if str(rc) == "-2":
         # #161: start bez END i bez zywego procesu (zabity, restart) -- job-stats daje rc -2
         return _(u"PRZERWANY")
@@ -5026,6 +5130,7 @@ def replica_last_run(srow, stats_failed=False):
         return u"-"
     rc = srow.get("last_rc")
     word = u"OK" if rc == 0 else (_(u"pominięty") if rc == 75 else _(u"PRZERWANY") if rc == -2 else
+                                  _(u"brak dysku") if rc == -4 else
                                   (_(u"OSTRZEŻENIE rc=%s") % rc if rc == 8 else _(u"BŁĄD rc=%s") % rc))
     at = srow.get("last_at") or ""
     return (u"%s %s" % (word, dshow(at))) if re.match(r"\d{4}-\d{2}-\d{2}", at) else word
@@ -5047,6 +5152,9 @@ def replica_disks_words(r):
     g = [x for x in (r.get("media_guids") or "").split(",") if x]
     if not g:
         return _(u"po nazwie puli -- ID nieznane (zmiana repliki dopisze ID podłączonego dysku)")
+    if r.get("disks"):
+        # #S3 pkt 2: pod spodem wiersz na dysk -- tu tylko ile i jak rozpoznawane
+        return _(u"%d, rozpoznawane po ID puli") % len(g)
     return _(u"%d po ID puli: %s") % (len(g), ", ".join(g))
 
 
@@ -5154,11 +5262,17 @@ def replica_detail_pairs(r, ch, srow=None, stats_failed=False):
              (_(u"Kiedy"), when),
              (_(u"Dyski"), replica_disks_words(r)),
              (_(u"Ostatnio podłączony"), dshow(r.get("last_seen")) or _(u"nigdy (brak pliku last-seen bramy)"))]
+    # #S3 pkt 2 (wlasciciel 2026-12-16): pod "Dyski" po jednym wierszu na dysk, znacznik przy wlozonym.
+    if r.get("disks"):
+        _i = next(i for i, p in enumerate(pairs) if p[0] == _(u"Dyski")) + 1
+        pairs[_i:_i] = replica_disk_rows(r, ch)
     # rotate_every (wlasciciel 2026-12-12): co ile dysk ma byc wymieniony; od kiedy obecny w uzyciu.
     if r.get("media") == "removable":
         _rv = (r.get("rotate_every") or "").strip()
         if not _rv:
-            pairs.append((_(u"Wymiana dysku"), _(u"nie pilnowana")))
+            # #S3 pkt 5 (Salamon 2026-12-15): samo "nie pilnowana" nie mowilo, co to i jak wlaczyc.
+            pairs.append((_(u"Wymiana dysku"), _(u"nie pilnowana -- po włączeniu (e, Wymiana dysku) przyjdzie "
+                                                 u"mail, gdy ten sam dysk jest w użyciu dłużej niż zadany czas")))
         else:
             _rs = r.get("rotation_since") or ""
             pairs.append((_(u"Wymiana dysku"), (_(u"co %s; obecny dysk w użyciu od %s") % (_rv, dshow(_rs))) if _rs
@@ -5173,6 +5287,9 @@ def replica_detail_pairs(r, ch, srow=None, stats_failed=False):
     elif srow:
         _rc = srow.get("last_rc")
         pairs.append((_(u"Ostatni przebieg"), u"%s   %s" % (dshow(srow.get("last_at") or "?"), rc_word(_rc))))
+        if "last_copy" in srow:
+            pairs.append((_(u"Ostatnia kopia"), dshow(srow["last_copy"]) if srow["last_copy"]
+                          else _(u"brak w oknie przebiegów")))
         pairs.append((_(u"Czas"), times_words(srow.get("last_s"), srow.get("avg_s"), srow.get("max_s"))))
         pairs.append((_(u"Wywołania"), calls_words(srow.get("runs"), srow.get("failures"), srow.get("warnings"))))
     else:
@@ -5195,7 +5312,9 @@ def render_nosniki(data, cursor, width, height, now, ch, message="", focus="list
     for r in reps:
         st = MEDIA_STATES.get(r.get("present", "unknown"), MEDIA_STATES["unknown"])
         s = r.get("schedule") or "?"
-        cells.append([r.get("name") or "?", replica_type_word(r), medium_usage_pct(r), dshow((r.get("last_current") or _(u"brak"))[:16]),
+        _dh = replica_disk_here(r)
+        cells.append([r.get("name") or "?", disk_short(_dh) if _dh is not None and not r.get("held") else replica_type_word(r),
+                      medium_usage_pct(r), replica_done_cell(r),
                       (_(u"kopia trwa od %s") % dshow(r["running_since"])) if r.get("running_since")
                       else insert_wait(r) or replica_last_run(replica_stats_row(data, r.get("name")), data.failed("stats")),
                       _(u"po podłączeniu") if s == "on-insert" else cron_words(s) + (_(u" + po podłączeniu") if r.get("on_insert") == "yes" else "")])
@@ -7525,6 +7644,13 @@ class UI(object):
                 n = self.window[1]["replica"]
                 self.window, self.scroll = None, 0
                 return self.run_dialog([self.zb(), "add-replica", n, "--ask"]) or "stay"
+            elif k in ("a", "u") and self.window[0] == "panel" and self.window[1].get("replica") \
+                    and k in (self.window[1].get("disks") or ""):
+                # #S3 pkt 4: dodaj / usun dysk wprost z okna repliki -- ta jedna czynnosc, potem plan.
+                n = self.window[1]["replica"]
+                self.window, self.scroll = None, 0
+                return self.run_dialog([self.zb(), "add-replica", n, "--ask"],
+                                       env={"DISK_DO": "add" if k == "a" else "del"}) or "stay"
             elif k == "d" and self.window[0] == "relacja" and self.window[1].get("kind") == "relation" \
                     and finish_argv(self.window[1].get("rel") or {}):
                 # DOKONCZ (paczka A finiszu, 2026-10-18): relacja, ktora nie jest aktywna,
@@ -7841,7 +7967,17 @@ class UI(object):
         rp = (self.data.replicas or {}).get("replicas", [])[c]
         return {"kind": "panel", "name": _(u"nośnik %s") % rp.get("name"),
                 "pairs": replica_detail_pairs(rp, ch, replica_stats_row(self.data, rp.get("name")), self.data.failed("stats")),
-                "replica": rp.get("name"), "orphans": len(rp.get("orphans") or [])}
+                "replica": rp.get("name"), "orphans": len(rp.get("orphans") or []),
+                "disks": replica_disk_keys(rp)}
+
+
+def replica_disk_keys(rp):
+    """#S3 pkt 4 (wlasciciel 2026-12-16, Salamon: "zbyt ukryte w menu"): klawisze dysku w oknie
+    repliki. Tylko wymienna (jak kolumna Dysk: wszystko poza "fixed"); 'u' tylko przy dwoch
+    dyskach lub wiecej (ostatniego sie nie usuwa)."""
+    if (rp.get("media") or "") == "fixed":
+        return ""
+    return "au" if len([x for x in (rp.get("media_guids") or "").split(",") if x]) > 1 else "a"
 
 
 def relation_window_lines_dispatch(ui, obj, width):
@@ -7955,7 +8091,10 @@ def _ui_render(self, width, height):
         else:
             foot = _(u"Esc zamyka   strzałki/PgUp/PgDn przewijają")
             if obj.get("replica"):
-                foot = _(u"e zmienia replikę   Esc zamyka   strzałki/PgUp/PgDn przewijają")
+                # #S3 pkt 5: "e edycja" stylem stopki listy (Ins nowa, Del usuń); pkt 4: a / u.
+                dk = obj.get("disks") or ""
+                foot = _(u"e edycja") + (_(u"   a dodaj dysk") if "a" in dk else u"") + \
+                    (_(u"   u usuń dysk") if "u" in dk else u"") + _(u"   Esc zamyka   strzałki/PgUp/PgDn przewijają")
             if obj.get("template"):
                 foot = _(u"e zmienia szablon   Esc zamyka   strzałki/PgUp/PgDn przewijają")
             if obj.get("kind") == "relation":
@@ -8015,7 +8154,7 @@ UI.render = _ui_render_final
 # Litery i cyfry, ktore petla curses zamienia na klawisz -- ale TYLKO w oknie
 # na wierzchu (potwierdzenie: 't', 'e', 'q'; przewijanie: 'j', 'k'). Bez okna
 # kazdy drukowalny znak jest tekstem linii polecen.
-LETTER_KEYS = {ord("q"): "q", ord("j"): "j", ord("k"): "k", ord("t"): "t", ord("e"): "e", ord("d"): "d", ord("w"): "w", ord("s"): "s", ord("c"): "c",
+LETTER_KEYS = {ord("q"): "q", ord("j"): "j", ord("k"): "k", ord("t"): "t", ord("e"): "e", ord("d"): "d", ord("w"): "w", ord("s"): "s", ord("c"): "c", ord("a"): "a", ord("u"): "u",
                ord("?"): "F1", ord("h"): "F1"}
 
 

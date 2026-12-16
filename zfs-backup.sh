@@ -8903,10 +8903,11 @@ cmd_set_transfer() {
 # is wiped -- the plan says so, and it runs only with --yes. Admin tool.
 #
 # --list: the disks that are not in use, one per line, for the GUI:
-#   <by-id path><TAB><size><TAB><model><TAB><serial><TAB><what is on it>
-# The last field says what a prepare would erase: "zfs:<pool>" for a disk that
+#   <by-id path><TAB><size><TAB><model><TAB><serial><TAB><what is on it><TAB><pool ID>
+# The 5th field says what a prepare would erase: "zfs:<pool>" for a disk that
 # carries an EXPORTED pool (another replica's medium in the slot, say), the
-# filesystem type for anything else, "-" for an empty disk.
+# filesystem type for anything else, "-" for an empty disk. The 6th (B25) is the
+# ID (GUID) of the pool on it, comma-separated if several, "-" if none.
 media_disk_in_use() {   # <device> -> reason on stdout, rc 0 = in use
     local dev; dev=$(readlink -f "$1" 2>/dev/null) || dev="$1"
     local name="${dev##*/}" m z
@@ -8919,6 +8920,15 @@ media_disk_in_use() {   # <device> -> reason on stdout, rc 0 = in use
         [ "$z" = "$dev" ] || [ "${pk:-}" = "$name" ] && { echo "it is part of an imported pool ($z)"; return 0; }
     done < <(zpool status -P 2>/dev/null | awk '$1 ~ "^/dev/" {print $1}')
     return 1
+}
+
+# B25 (owner 2026-12-16): the pool IDs (GUIDs) on a disk, comma-separated, from lsblk's
+# UUID of its zfs_member partitions -- with <pool>, only the partitions of that pool name.
+# Read only; digits only, anything else is dropped.
+media_pool_guids() {   # <device> [<pool>] -> stdout
+    lsblk -nr -o FSTYPE,LABEL,UUID "$1" 2>/dev/null \
+        | awk -v p="${2:-}" '$1 == "zfs_member" && (p == "" || $2 == p) && $3 ~ /^[0-9]+$/ {print $3}' \
+        | sort -u | paste -sd, -
 }
 
 # What the drive says its physical sector is, against what the kernel was told.
@@ -9005,9 +9015,12 @@ cmd_prepare_media() {
             [ -n "$id" ] || id="/dev/$n"
             model=$(lsblk -dn -o MODEL "/dev/$n" 2>/dev/null | sed 's/ *$//')
             serial=$(lsblk -dn -o SERIAL "/dev/$n" 2>/dev/null | sed 's/ *$//')
-            local onit
+            local onit pg
             onit=$(lsblk -nr -o FSTYPE,LABEL "/dev/$n" 2>/dev/null | awk '$1 != "" {print ($1 == "zfs_member" ? "zfs:" $2 : $1)}' | sort -u | paste -sd, -)
-            printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$size" "${model:--}" "${serial:--}" "${onit:--}"
+            # B25 (owner 2026-12-16): 6th column, the ID (GUID) of the pool on the disk --
+            # lsblk's UUID of a zfs_member is the pool GUID (measured: equal to zdb pool_guid)
+            pg=$(media_pool_guids "/dev/$n")
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$size" "${model:--}" "${serial:--}" "${onit:--}" "${pg:--}"
         done < <(lsblk -dn -o NAME,SIZE,TYPE 2>/dev/null | awk '$3 == "disk" && $1 !~ /^zd/ && $2 !~ /^0(B)?$/ {print $1, $2}')
         return 0
     fi
@@ -9043,9 +9056,14 @@ cmd_prepare_media() {
         echo "  2. zfs create $pool/$base   -- marks it as this replica's medium (NOT encrypted)"
     fi
     echo "  3. zpool export $pool       -- the disk can be unplugged"
-    if zpool import 2>/dev/null | awk -v p="$pool" '$1 == "pool:" && $2 == p {f=1} END {exit !f}'; then
-        echo "  note:     another disk with a pool '$pool' is in the slot (not imported) -- a rotation pair, told apart by GUID"
-    fi
+    # B25 (owner 2026-12-16): the note named "another disk" also when the only disk with
+    # this pool name was the selected one. Now: the selected disk's own pool is said as
+    # such, with its ID; "another disk" only for an ID that is not on the selected disk.
+    local _own _oth
+    _own=$(media_pool_guids "$real" "$pool")
+    [ -n "$_own" ] && echo "  note:     THIS disk holds pool '$pool' (ID $_own) -- formatting erases it; the disk gets a new ID"
+    _oth=$(zpool import 2>/dev/null | awk -v p="$pool" -v own=",$_own," '$1 == "pool:" {inp = ($2 == p)} inp && $1 == "id:" && index(own, "," $2 ",") == 0 {print $2}' | paste -sd, -)
+    [ -n "$_oth" ] && echo "  note:     another disk with a pool '$pool' is in the slot (not imported, ID $_oth) -- a rotation pair, told apart by GUID"
     if [ "$yes" -ne 1 ]; then
         echo ">>> plan only. Re-run with --yes to do it."
         return 0
@@ -10193,6 +10211,46 @@ replica_other_dsts() {
 }
 
 
+# #S3 (design docs/internal/designs/S3-per-disk-records.md): one object per disk of a
+# removable replica, in the order of media_guids, from the gate's <label>.disk.<guid> records
+# (key=value, read as data). A disk with no record yet: only its guid. Seed (first run after the
+# update): the disk named by <label>.synced guid= gets the .current mtime as its last copy.
+# Files only -- no ZFS call. Numbers that are not numbers become null.
+replica_disks_json() {   # <name> <media_guids> -> stdout: [ {...}, ... ] without the brackets
+    local _n="$1" _mg="$2" _sd="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}" _g _f _out="" _seedg="" _seedt="" _o _l _k _v _j
+    _seedg="$(sed -n 's/^guid=//p' "$_sd/$_n.synced" 2>/dev/null | head -1)"
+    [ -e "$_sd/$_n.current" ] && _seedt="$(date -r "$_sd/$_n.current" '+%s' 2>/dev/null)"
+    for _g in ${_mg//,/ }; do
+        case "$_g" in ''|*[!0-9]*) continue ;; esac
+        _f="$_sd/$_n.disk.$_g"
+        # awk only picks the keys (last one wins, control bytes dropped); the JSON is
+        # built here, text through json_escape (B26 F2: an awk gsub escape did not
+        # double a backslash)
+        _o="$(awk -F= -v g="$_g" -v sg="$_seedg" -v st="$_seedt" '
+            { k = $1; v = substr($0, length(k) + 2); gsub(/[[:cntrl:]]/, "", v); val[k] = v }
+            END {
+                if (!("current" in val) && g == sg && st ~ /^[0-9]+$/) val["current"] = st
+                n = split("model serial seen current newest size alloc", ks, " ")
+                for (i = 1; i <= n; i++) print ks[i] "=" val[ks[i]]
+            }' "$([ -r "$_f" ] && printf '%s' "$_f" || printf /dev/null)" 2>/dev/null </dev/null)"
+        _j="{\"guid\":\"$_g\""
+        for _k in model serial seen current newest size alloc; do
+            _v=""
+            while IFS= read -r _l; do
+                [ "${_l%%=*}" = "$_k" ] && { _v="${_l#*=}"; break; }
+            done <<< "$_o"
+            case "$_k" in
+                model|serial)
+                    if [ -n "$_v" ]; then _j="$_j,\"$_k\":\"$(json_escape "$_v")\""; else _j="$_j,\"$_k\":null"; fi ;;
+                *)
+                    case "$_v" in ''|*[!0-9]*) _j="$_j,\"$_k\":null" ;; *) _j="$_j,\"$_k\":$_v" ;; esac ;;
+            esac
+        done
+        _out="$_out${_out:+,}$_j}"
+    done
+    printf '%s' "$_out"
+}
+
 # bytes -> 1.2G style, for the text views
 replica_hbytes() { awk -v b="$1" 'BEGIN { split("B K M G T P", u, " "); i = 1; while (b >= 1024 && i < 6) { b /= 1024; i++ }
                                           if (i == 1) printf "%dB", b; else printf "%.1f%s", b, u[i] }'; }
@@ -10289,6 +10347,7 @@ cmd_list_replicas() {
         # and that is the single most misleading thing a front end could show.
         # Asked here rather than in the gate so its exit contract, which the
         # generated cron lines depend on, is left exactly as it is.
+        local _sg=""   # #S3: read below as here_guid -- never the previous replica's
         if [ "$present" = "away" ]; then
             if zpool import 2>/dev/null | awk -v p="$pool" '$1=="pool:" && $2==p {found=1} END{exit !found}'; then
                 present="available"
@@ -10313,6 +10372,18 @@ cmd_list_replicas() {
             if [ "$media" = removable ] && [ -n "$mg" ] && [ -n "$wguid" ]; then
                 case ",$mg," in *",$wguid,"*) ;; *) wwhy=guid ;; esac
             fi
+        fi
+        # #S3: WHICH of the replica's disks is in the slot. Read-only: an accepted, imported
+        # disk has no GUID read above (the one new call); the scan's and the wrong disk's are
+        # reused. Empty when unknown, and for a fixed medium.
+        local hguid=""
+        if [ "$media" = removable ]; then
+            case "$present" in
+                here) hguid=$(zpool get -H -o value guid "$pool" 2>/dev/null) || hguid="" ;;
+                available) hguid="${_sg:-}" ;;
+                wrong_medium) hguid="$wguid" ;;
+            esac
+            case "$hguid" in *[!0-9]*) hguid="" ;; esac
         fi
         [ -r "/var/lib/zfs-snapshot-all/media/$name.last-seen" ] \
             && last="$(cat "/var/lib/zfs-snapshot-all/media/$name.last-seen" 2>/dev/null)"
@@ -10399,8 +10470,9 @@ JSRC
             done <<ORPHEOF
 $_orph
 ORPHEOF
-            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","scrub_wait_since":"%s","scrub_wait_pct":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","rotate_every":"%s","rotation_since":"%s","rotate_beep":"%s","orphans":[%s],"orphans_read":"%s"}' \
-                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$swait" "$swpct" "$insin" "$wwhy" "$wguid" "$_held" "$ro" "$_rots" "$beep" "$_oarr" "$REPLICA_ORPHANS_READ"
+            printf '{"name":"%s","source":"%s","sources":[%s],"dst":"%s","schedule":"%s","prefix":"%s","media":"%s","recursive":"%s","history":"%s","present":"%s","last_seen":"%s","last_current":"%s","monitor_warn":"%s","monitor_crit":"%s","exclude_child":[%s],"exclude_family":"%s","media_guids":"%s","on_insert":"%s","keep":"%s","vacuum":"%s","first_copy":"%s","raw":"%s","media_key":"%s","medium_size":"%s","medium_alloc":"%s","running_since":"%s","scrub_wait_since":"%s","scrub_wait_pct":"%s","insert_in":"%s","wrong_why":"%s","wrong_guid":"%s","held":"%s","rotate_every":"%s","rotation_since":"%s","rotate_beep":"%s","orphans":[%s],"orphans_read":"%s","here_guid":"%s","disks":[%s]}' \
+                "$name" "$src" "$_jarr" "$dst" "$sched" "$pref" "${media:-fixed}" "$rec" "$hist" "$present" "$last" "$lcur" "$mw" "$mc" "$_xarr" "$(json_escape "$_xfam")" "$mg" "${oi:-no}" "$kp" "$(json_escape "$vc")" "${fc:-newest}" "${rw:-no}" "$_mk" "$msize" "$malloc" "$rsince" "$swait" "$swpct" "$insin" "$wwhy" "$wguid" "$_held" "$ro" "$_rots" "$beep" "$_oarr" "$REPLICA_ORPHANS_READ" "$hguid" \
+                "$([ "$media" = removable ] && replica_disks_json "$name" "$mg")"
         else
             # #152 (pve1 2026-12-07): a replica with vacuum keeps its own retention, not "all"
             # of the collector's history; the column says so and the families follow below.
@@ -20796,11 +20868,27 @@ cmd_job_stats() {
     # Open starts are a STACK per label (the run-rows rule above, lab 2026-11-07): the
     # lock skip (rc 75) of a second start ends first and must not take the start of the real run.
     /ZFS-JOB BEGIN/ { l = label(); if (l != "") bt[l, ++sp[l]] = $1; next }
+    # #S3 (Salamon 2026-12-15): a replica run whose disk was not in the slot ends rc 0 on
+    # purpose (gen-cron media_bracket: a disk in a safe must not alarm), and read as "OK".
+    # The media gate says it in its own line, by replica name; that run is rc -4 here, with
+    # the line as its text. Keyed by name, not by position: other jobs log in between.
+    /- SKIPPED: medium .* for .* is not here/ {
+        an = $0; sub(/^.* for \047/, "", an); sub(/\047 is not here.*$/, "", an)
+        at = $0; sub(/^[0-9-]+ [0-9:]+ - /, "", at); gsub(/\t/, " ", at)
+        abw[an] = $1 " " $2; abt[an] = at
+    }
     /ZFS-JOB END/ {
         l = label(); rc = ($NF ~ /^rc=/) ? substr($NF,4) + 0 : 0
+        an = l
+        if (sub(/^(.* )?replica copy \(/, "", an) && sub(/\)$/, "", an) && (an in abw)) {
+            b0 = (sp[l] > 0) ? bt[l, sp[l]] : ""; b0 = substr(b0, 1, 10) " " substr(b0, 12, 8)
+            e0 = substr($1, 1, 10) " " substr($1, 12, 8)
+            if (rc == 0 && abw[an] <= e0 && (b0 == " " || abw[an] >= b0)) { rc = -4; abs_txt = abt[an] } else abs_txt = ""
+            delete abw[an]; delete abt[an]
+        } else abs_txt = ""
         if (l != "" && $1 >= since) {
-            etxt = ""; tail = ""
-            if (rc != 0 && rc != 75) {
+            etxt = abs_txt; tail = ""
+            if (rc != 0 && rc != 75 && rc != -4) {
                 for (k = 1; k <= nb; k++) {
                     ln = buf[k]
                     if (etxt == "" && ln ~ /Refusing|ERROR|FATAL|[Ee]rror:|cannot /) etxt = ln

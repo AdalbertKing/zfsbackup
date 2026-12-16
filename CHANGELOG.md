@@ -6,6 +6,55 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.66] — 2026-12-16
+
+### Each disk of a removable replica has its own record (REV-20261216-B26)
+
+- The media gate keeps one record per disk, `<label>.disk.<guid>` in its state directory
+  (`key=value`). Attach writes `seen`, `model` and `serial` for a disk the checks accepted.
+  A recorded copy, and a skip because the disk is already current, write `current`. Detach writes
+  `size` and `alloc` when `zpool list` answers, and `newest` (the newest snapshot) only when this
+  run's tree reading succeeded. A record that cannot be written is a `note:` line; the gate's result does not change.
+  `forget` removes the records with the replica.
+- `list-replicas --json` adds `here_guid` (the ID of the disk in the slot: the imported pool's,
+  or the import scan's) and `disks` (one object per disk in the order of `media_guids`, from the
+  records). A disk with no `current` yet that `.synced` names gets the `.current` time as its copy.
+- F6: the Dysk / Disk column names the disk in the slot (model, then the last 4 characters of the
+  serial). Wykonana / Done is the copy on THAT disk ("brak na tym dysku" / "none on this disk"
+  when it has none). With no disk in the slot it is the newest copy on any disk, with that disk's
+  name. The Nośnik / Replica disk line uses the same date. The replica details list each disk
+  under Dyski / Disks with ► at the one in the slot.
+- Review fixes: a disk whose allocation is unknown shows `zajęte ? z …` / `used ? of …`, not
+  0%. A backslash in a disk's model or serial no longer breaks the `list-replicas --json`
+  output with mawk (Debian's default awk).
+
+### Adding and removing a replica disk from the replica window (REV-20261216-B25)
+
+- F6 replica window: `e edycja` / `e edit` (was "e zmienia replikę"); for a removable replica
+  `a` adds a disk and `u` removes one (only with two disks or more). The key runs that one
+  action and then the plan. They were two levels down: change → Nośnik → removable.
+- The change card is titled `Edycja: NAZWA` / `Edit: NAME` and lists `Dodaj dysk` and `Usuń dysk`
+  at the first level (under the line). The Nośnik step keeps them.
+- Disk swap, when not watched, says what watching gives and where to turn it on.
+- Adding a disk: the list of disks to format names a disk already recorded in this replica
+  (`UWAGA: dysk TEJ repliki, kasuje jej kopie; ID …` / `WARNING: a disk of THIS replica, erases
+  its copies; ID …`) instead of only "has pool". The format plan
+  says `THIS disk holds pool 'X' (ID …)` for the selected disk, and "another disk with a pool
+  'X' is in the slot" only for another disk (with its ID); before, it said "another disk" also
+  about the selected one. `prepare-media --list` has a 6th column: the pool ID on the disk.
+
+### A replica run without its disk is "no disk", not OK (REV-20261216-B24)
+
+- `job-stats --runs`: a replica copy run whose media gate wrote `SKIPPED: medium ... is not here`
+  ends rc 0 by design; it now gets rc `-4` and the gate's line as its text. Matched by replica
+  name and time, so another job or another replica's line in between does not mark it.
+- F6/F2: such a run reads `brak dysku` / `no disk` in Runs, in the F6 list's Last run column and
+  in Health; Health adds `Ostatnia kopia` / `Last copy`, the end of the newest rc 0 run in the
+  runs window. It is not a failure and not an alarm.
+- F6 lower tab [Runs]: a running run shows Time (how long it has run) and Sent (how much has
+  arrived, and the rate when the engine reports one), as F2 does. It showed `-` and `-`.
+- The mail digest still counts such a run as a run with rc 0 (its twin text is unchanged).
+
 ## [1.0.65] — 2026-12-15
 
 ### How much space a copy takes (REV-20261215-B23)
