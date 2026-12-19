@@ -887,6 +887,15 @@ Inspection / teardown:
                                     to. A profile that does not validate is a row
                                     saying so, never a fatal for the whole catalogue.
   zfs-backup.sh show-config NAME [--json] [--config=PATH]
+  zfs-backup.sh coverage DATASET... [--config=PATH]
+                                    read only: which relation of this host already
+                                    covers a dataset (the overlap rule local-backup
+                                    refuses by), one line each: dataset, relation,
+                                    section, config. Reads the resolved config and the
+                                    one each account's managed cron block names, unless
+                                    --config. rc 0 + nothing printed = free; rc 3 = a
+                                    crontab or config could not be read (stderr says
+                                    which): what was printed holds, silence proves nothing.
   zfs-backup.sh edit-config [NAME] [--account=USER] [--yes]
                                     crontab -e for the config: opens a copy in
                                     $VISUAL/$EDITOR/nano/vi (with NAME: the config that
@@ -10315,6 +10324,98 @@ replica_disks_json() {   # <name> <media_guids> -> stdout: [ {...}, ... ] withou
 replica_hbytes() { awk -v b="$1" 'BEGIN { split("B K M G T P", u, " "); i = 1; while (b >= 1024 && i < 6) { b /= 1024; i++ }
                                           if (i == 1) printf "%dB", b; else printf "%.1f%s", b, u[i] }'; }
 
+# Kampania 19.12 (#242): the new-relation wizard learned of an overlap only at the plan, seven
+# steps later. This answers it right after the datasets step, by the same rule (each dataset
+# checked as a recursive request: equal, under a recursive section, or a section under it).
+# B36 F4: the configs read are the ACTIVE ones -- the resolved config and the one each account's
+# managed cron block names (# Source:), not a glob of files next to it (a custom path was
+# invisible, a stale file would have been proof). What could not be read is not "free": the
+# lines found are still printed, and rc 3 says the answer is incomplete (stderr says what).
+# B36 F5 (design B36-F5-coverage-advisory.md): a positive ADVISORY. A row is a found relation;
+# silence never proves that no relation makes the snapshots. Every read that did not finish is a
+# gap (rc 3): a managed block without # Source:, a config that is not a regular file, a failed
+# copy, a header probe ending rc >= 2, a failed dedup. Each config is copied once and scanned
+# from the copy, so a read after the check cannot differ. rc 0 only when nothing failed.
+coverage_block_src() {   # <account> -> its block's config path; rc 1 unreadable, rc 2 block without source
+    local acct="$1" tmp src
+    tmp=$(mktemp) || return 1
+    if ! cron_read "$acct" "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
+    src="$(cron_block_source < "$tmp")"
+    if [ -z "$src" ] && grep -qE '^# BEGIN zfs-backup-managed|zfs-job\.sh' "$tmp"; then rm -f "$tmp"; return 2; fi
+    rm -f "$tmp"
+    printf '%s' "$src"
+}
+cmd_coverage() {
+    local config="" a f r line hdr rel acct src k rc wd copy n
+    local -a req=() files=() use=() miss=() accts=()
+    local -A seen=() copyof=()
+    for a in "$@"; do
+        case "$a" in
+            --config=*) config="${a#*=}" ;;
+            -*)         die "coverage: unknown option '$a'" ;;
+            *)          req+=("$a") ;;
+        esac
+    done
+    [ "${#req[@]}" -gt 0 ] || die "coverage: name at least one dataset"
+    if [ -n "$config" ]; then
+        [ -r "$config" ] || die "coverage: no readable config at $config"
+        files=("$config")
+    else
+        cron_context_resolve adopt "" "$(cron_target_user)" "" ""
+        # No file yet (a fresh host, no relation) holds nothing: not a gap.
+        [ -e "$CRON_CTX_FILE" ] && files+=("$CRON_CTX_FILE")
+        if [ "$(id -u)" -eq 0 ]; then
+            mapfile -t accts < <(cron_known_accounts)
+        else
+            # Only root reads other accounts' crontabs (and cron_read of "root" by anyone
+            # else reads the caller's own): one's own block only, and say so.
+            accts=("$(id -un)")
+            miss+=("not root: other accounts' crontabs were not read")
+        fi
+        for acct in ${accts[@]+"${accts[@]}"}; do
+            [ -n "$acct" ] || continue
+            getent passwd "$acct" >/dev/null 2>&1 || continue   # a candidate with no account has no crontab
+            src="$(coverage_block_src "$acct")"; rc=$?
+            case "$rc" in
+                0) [ -n "$src" ] && files+=("$(normalize_cron_source "$src")") ;;
+                2) miss+=("the managed cron block of '$acct' names no config (# Source:)") ;;
+                *) miss+=("the crontab of '$acct' could not be read") ;;
+            esac
+        done
+    fi
+    wd="$(mktemp -d)" || die "coverage: mktemp failed"
+    n=0
+    for f in ${files[@]+"${files[@]}"}; do
+        k="$(readlink -f -- "$f" 2>/dev/null)"; [ -n "$k" ] || k="$f"
+        [ -z "${seen[$k]:-}" ] || continue
+        seen[$k]=1
+        if [ ! -e "$f" ]; then miss+=("$f: named by a managed cron block, missing"); continue; fi
+        if [ ! -f "$f" ]; then miss+=("$f: not a regular file"); continue; fi
+        n=$((n + 1)); copy="$wd/c$n"
+        if ! cat -- "$f" > "$copy" 2>/dev/null; then miss+=("$f: could not be read"); continue; fi
+        grep -cE '^\[(dataset|prune):' "$copy" >/dev/null 2>&1; rc=$?
+        if [ "$rc" -ge 2 ]; then miss+=("$f: its sections could not be read (grep rc=$rc)"); continue; fi
+        use+=("$f"); copyof[$f]="$copy"
+    done
+    : > "$wd/rows"
+    for f in ${use[@]+"${use[@]}"}; do
+        copy="${copyof[$f]}"
+        for r in "${req[@]}"; do
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                hdr="${line#  }"; hdr="${hdr%% *}"
+                rel="$(section_field "$copy" "$hdr" relation)"
+                printf '%s\t%s\t%s\t%s\n' "$r" "${rel:--}" "$hdr" "$f" >> "$wd/rows"
+            done < <(config_section_overlap "$copy" "$r" "$r"; echo)   # each line starts with \n, the last has none
+        done
+    done
+    awk '!seen[$0]++' "$wd/rows" || miss+=("the rows found could not be listed")
+    rm -rf "$wd"
+    [ "${#miss[@]}" -eq 0 ] && return 0
+    printf 'coverage: INCOMPLETE -- %s\n' "${miss[@]}" >&2
+    return 3
+}
+
 cmd_list_replicas() {
     local as_json=0 config="" a
     for a in "$@"; do
@@ -11733,6 +11834,9 @@ cmd_local_backup() {
         [ -z "${conflict//[[:space:]]/}" ] && conflict=""
     fi
     if [ -n "$conflict" ]; then
+        # Kampania 19.12 (#242): the flat and the --recursive pass both find an equal path;
+        # each section is said once.
+        conflict=$'\n'"$(printf '%s\n' "$conflict" | awk 'NF && !seen[$0]++')"
         rm -f "$cand"
         die "local-backup: a job for these sources / target '$target' would overlap coverage already in $config:$conflict
 Nothing has been changed. Two jobs covering the same datasets would send and prune the same snapshots under different policy. If the overlap is intended, express it in native CONFIG v4 manually; the high-level path deliberately will not.
@@ -27279,6 +27383,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         local-backup)     shift; cmd_local_backup "$@" ;;
         add-replica)      shift; cmd_add_replica "$@" ;;
         list-replicas)    shift; cmd_list_replicas "$@" ;;
+        coverage)         shift; cmd_coverage "$@" ;;
         zfs-tree)         shift; cmd_zfs_tree "$@" ;;
         zfs-snapshots)    shift; cmd_zfs_snapshots "$@" ;;
         remove-replica)   shift; cmd_remove_replica "$@" ;;

@@ -6,6 +6,85 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.71] — 2026-12-19
+
+### GUI: a dataset another relation covers is refused right after the tree (#242-#244)
+
+- New relation, local copy or local snapshots: right after the datasets tree the wizard asks
+  `zfs-backup.sh coverage` (new, read only). It uses the rule by which `local-backup` refuses an
+  overlap. It reads the active configs of the host: the resolved one and the one each account's
+  managed cron block names. A dataset that another relation covers is named with that relation,
+  and the tree comes back with the selection. Before, the wizard went through all its steps, and
+  the plan was refused ("would overlap coverage"). That refusal now names each section once; it
+  listed one twice. If the operator then goes back, the last accepted selection returns, not
+  the refused one.
+- `coverage` is an advisory: a row is a found relation, and an empty answer proves nothing. It
+  returns 3 for any read it could not finish: a crontab, a managed block without `# Source:`, a
+  config that is missing or not a regular file or could not be read, or a non-root caller. It
+  names the gap on stderr and still prints what it found.
+- The window "Migawki naszej rodziny już są na źródle" of a local copy says only that no relation
+  that makes those snapshots was found in the configs read. It says so only after a complete
+  answer. Before, it guessed "most often pvesr".
+- The replica panel's hint for a disk swap that is not watched says "Enter on the replica, then
+  e". Before, it said "e", and `e` on the F6 list goes to the command line.
+
+### `install.sh --check`: what blocks, what the install makes, what was found (REV-20261218-B35)
+
+- The audit's last lines split its count. They list what blocks the install, count what the
+  install creates or repairs by itself, and list what was found on the host and what to look
+  at. Before, one number ("audit found 29 issue(s)") mixed a missing package that apt installs
+  with one apt cannot fetch. The first line and the exit code are unchanged.
+- Each package the host lacks is asked of apt, as the install asks:
+  `apt-get install --print-uris --no-install-recommends`, plus a HEAD request per file. The
+  files that cannot be fetched are named. What happens depends on the package:
+  - an optional one (`mc`, `zstd`, `mail`, ...) is a degradation: the install goes on without it;
+  - a required one MAY block, because the install retries with `apt-get update` and the
+    main-archive version. It is never a sure BLOCK: the audit sees only today's package lists,
+    and the update refreshes the live sources even when a dead one fails (review F6).
+
+  For an end-of-life Debian release (buster) the audit names archive.debian.org and changes
+  nothing. An apt source whose `InRelease` and `Release` both answer 404 is reported as found
+  (`.list` files only).
+- Active cron lines of the old v1.x scripts (`zfs-clone-all.sh`, `zfs-prune-snapshots.sh`,
+  `zincrsend.sh`, `zfs-snapshot-all.sh`) are found in root's crontab, `/etc/crontab` and
+  `/etc/cron.d`, in any directory, with a count of the `automated_*` snapshots per family. This
+  runs on an install too. Before, nothing looked outside the package directory. `--move-old`
+  still moves only that directory: scripts elsewhere are named, not moved.
+- Proxmox leftovers: a directory in `/etc/pve/nodes` that is no node of the cluster, and an
+  enabled `pvesr` job whose target is no node of the cluster. The audit reports them and
+  changes nothing.
+
+### GUI: the replica beep is Yes or No, and a new replica asks it (REV-20261218-B34)
+
+- The beep window of a replica is a choice: "Nie", "Tak (pon-pt, 08-16)" or "Tak, w innych
+  godzinach…", which then asks the hours. Before, it was a text field for `HH-HH`, "tak" or empty.
+  The window no longer talks about the speaker. When the host cannot beep, the plan says so
+  (`BEEP:`), and Run sets the beep up, as before.
+- The new-replica wizard asks about the beep right after "Wymiana dysku". Before, only editing an
+  existing replica could set it.
+
+### GUI: the family window says what each answer does; a leaf under a skipped parent (REV-20261218-B33)
+
+- New relation, window "Migawki naszej rodziny już są na źródle": the answers name their effect.
+  "Przejmij" goes on making the same snapshots and prunes the old ones by retention. "Tylko
+  kopiuj" (a copy) creates and deletes nothing on the source. "Osobna rodzina obok" (snapshots on
+  a remote host) leaves the other family alone. The old words ("resztki", "przyjmuję") read the
+  other way round.
+- A local relation that only makes snapshots (no copy) now asks too when the source already has
+  snapshots of our family. It has one answer, take over, and the plan says so (`PRZEJĘTE`).
+  Before, the old snapshots went into its retention without a word.
+- The dataset tree (new relation and Edit relation) selects a dataset under a skipped parent on
+  its own; the parent stays skipped. Before, it refused ("Zaznacz najpierw ..."), and selecting
+  the parent put snapshots on empty parents. Such a relation reopened in Edit relation keeps
+  that dataset; before, an unchanged save dropped it.
+- The tree marks a dataset that is not selected itself, but has something selected below it, with
+  `[.]`. `[-]` now means only a selected dataset with part of its children, or with the current
+  ones only. Before, both showed `[-]`. The legends of the copy, snapshot and restore windows
+  name `[.]`.
+- Selecting a skipped parent again keeps a dataset that was selected on its own deeper down,
+  under another skipped dataset. Before, that dataset was silently dropped from the relation
+  (review F4).
+
 ## [1.0.70] — 2026-12-18
 
 ### `growth-known diagnose` on a pair over 2 GiB (REV-20261218-B32)
