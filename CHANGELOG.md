@@ -6,6 +6,31 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.73] — 2026-12-21
+
+### Freezing: one VM of a dataset left unfrozen; a false agent warning; a dropped connection retried (#P11, #D13, #P12, #M1)
+
+- New `zfs-backup.sh quiesce-skip NAME --vm=ID[,ID...] | --none [--yes] | --show`, and the
+  "VM freeze" row in the relation change (GUI). The named VMs are not frozen by that relation;
+  the others are, as the tiers say. A skipped VM's disks are crash-consistent in the snapshots,
+  by choice: no `_crash_` name, no exit code 8. Before, freezing could be turned off only for a
+  whole tier, so one VM without a working agent (or with a slow VSS) degraded every run of a
+  relation that also froze another VM.
+- Config: `quiesce_skip = 106` (VM numbers) in a `[dataset:]` or `[snaponly:]` section. gen-cron
+  carries it on `-q` as `,skip=106`; `snapsend.sh` and `snapget.sh` (remote source too) skip those
+  guests. Every change to the relation's sections keeps each section's own list; a section
+  `set-datasets` adds gets the list when all sections have the same one, and with different
+  lists that change is refused. A section with `quiesce_skip` and a `-q` in its `flags` is
+  refused by gen-cron, because that `-q` would still freeze the VM. A guest number must be a
+  Proxmox VMID (100..999999999; leading zeros dropped, `0106` is 106); anything else is refused
+  by gen-cron, by `-q ...,skip=` and by `quiesce-skip --vm=`.
+- gen-cron, as a delegated account: a guest config it cannot read (`/etc/pve/qemu-server/ID.conf`,
+  0640) is now reported as "not checked". Before, that VM was named as having no
+  qemu-guest-agent, which was false.
+- The loopback check (the first ssh to a source) retries a connection that sshd dropped before
+  authentication (`kex_exchange_identification ... Connection reset by peer`, MaxStartups while
+  several jobs start in one minute), at most 3 attempts. Before, that run ended with rc 1.
+
 ## [1.0.72] — 2026-12-20
 
 ### GUI and plans: small faults from the grumpy-admin test (#245-#257, #259)

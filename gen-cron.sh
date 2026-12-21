@@ -709,6 +709,47 @@ lint_quiesce() {
 # -e means "use the snapshot that is already there", so there is nothing being
 # created for a freeze to make consistent. Emitting -q anyway would put a promise
 # in the crontab that the run cannot keep.
+# #P11/#D13 (2026-12-20): quiesce_skip = guest numbers of this section's tree that are NOT frozen
+# ("106" or "101 106" or "101,106"). It rides on the -q value as ',skip=101:106', so the engine
+# reads it with the mode; without a freezing mode it asks for nothing and is left out.
+quiesce_skip_norm() {   # <quiesce_skip value> <context> -> "101 106" (canonical numbers, once each)
+    local s="$1" id out=""
+    # B38 F6: the raw value is checked before it is split -- an unquoted '*' or '10?' would
+    # otherwise expand against the files of the working directory (a file '106' -> VM 106).
+    [[ "$s" =~ ^[0-9,[:space:]]*$ ]] || die "$2: quiesce_skip='$s' -- Proxmox guest numbers only, e.g. 'quiesce_skip = 106' or '101 106'"
+    for id in ${s//,/ }; do
+        case "$id" in
+            *[!0-9]*) die "$2: quiesce_skip='$s' -- Proxmox guest numbers only, e.g. 'quiesce_skip = 106' or '101 106'" ;;
+        esac
+        # '0106' is VM 106. B38 F4: zeros go as text, never by arithmetic (it wraps at 2^64
+        # onto another guest); the rest must be a Proxmox VMID (pve_verify_vmid).
+        id="${id#"${id%%[!0]*}"}"
+        [[ "$id" =~ ^[1-9][0-9]{2,8}$ ]] || die "$2: quiesce_skip='$s' -- Proxmox guest numbers only (100..999999999), e.g. 'quiesce_skip = 106' or '101 106'"
+        case " $out " in *" $id "*) ;; *) out="${out:+$out }$id" ;; esac
+    done
+    printf '%s' "$out"
+}
+quiesce_with_skip() {   # <quiesce value> <quiesce_skip value> <context> -> the -q value
+    local q="$1" out
+    out="$(quiesce_skip_norm "$2" "$3")" || exit 1
+    [ -n "$out" ] || { printf '%s' "$q"; return 0; }
+    case "$q" in ""|no) printf '%s' "$q"; return 0 ;; esac
+    printf '%s,skip=%s' "$q" "${out// /:}"
+}
+# REV-20261220-B38 F2: a -q written in 'flags' wins over the 'quiesce' field (maybe_add_quiesce
+# keeps it as it is), so a skip list next to it would be shown and checked but never reach the
+# engine -- the VM would be frozen after all. Such a section is refused at render, nothing is
+# installed; the explicit flag's own strict/degrade is not rewritten behind its back.
+quiesce_skip_flags_conflict() {   # <raw flags> <quiesce_skip value> <context>
+    [ -n "${2//[ ,]/}" ] || return 0
+    local pairs
+    pairs="$(flags_opt_pairs "$1")" || die "$3: could not read flags='$1' to check it against quiesce_skip"
+    local letters; letters=$'\n'"$(printf '%s\n' "$pairs" | cut -f1)"$'\n'
+    if [[ "$letters" == *$'\n'q$'\n'* ]]; then
+        die "$3: quiesce_skip = $2 next to a -q in flags='$1' -- that -q would still freeze VM $2. Put the mode in 'quiesce =' (auto, auto,strict, auto,degrade) and take -q out of flags"
+    fi
+}
+
 maybe_add_quiesce() {
     local flags="$1" want="$2" tok
     case "$want" in
@@ -1791,7 +1832,7 @@ PRUNE_POLICY_FIELDS="prune_schedule pattern keep retain
 # shellcheck disable=SC2086
 _allow_fields dataset   use_template relation side pair_label recursive media pve_guest_guard pve_node \
                         bandwidth compression cipher history raw \
-                        passive exclude_family prune_foreign $DATASET_POLICY_FIELDS
+                        passive exclude_family prune_foreign quiesce_skip $DATASET_POLICY_FIELDS
 # shellcheck disable=SC2086
 _allow_fields prune     use_template relation side recursive clear_cut prune ssh_flags \
                         gfs gfs_pattern pair_label prune_foreign $PRUNE_POLICY_FIELDS
@@ -1839,7 +1880,7 @@ _allow_fields excluded  keep
 # tier_label, notify_word, monitor_*). ssh_flags: the same five options as
 # [prune:]. Retention of the source lives in its own [prune:<scope>]
 # (side = source), as for any remote source; this section never prunes.
-_allow_fields snaponly  use_template pair_label recursive notify notify_raw ssh_flags pve_guest_guard pve_node monitor_since
+_allow_fields snaponly  use_template pair_label recursive notify notify_raw ssh_flags pve_guest_guard pve_node monitor_since quiesce_skip
 
 # The single most useful thing to say about a rejected field is "you put it in
 # the wrong kind of section", which is a different mistake from "you misspelled
@@ -2799,8 +2840,13 @@ build_dataset() {
             # (2026-10-25: local-backup --passive with 'full' warned four times per render).
             [ "$scope_passive" = yes ] && quiesce=""
             lint_quiesce "$quiesce" "[dataset:$ds_path] tier=$tier" "$direction"
+            local qskip
+            resolve_field_v qskip quiesce_skip "$ds" || qskip=""
+            qskip="$(quiesce_skip_norm "$qskip" "[dataset:$ds_path]")" || exit 1
+            quiesce_skip_flags_conflict "$flags" "$qskip" "[dataset:$ds_path] tier=$tier"
+            quiesce="$(quiesce_with_skip "$quiesce" "$qskip" "[dataset:$ds_path]")" || exit 1
             flags="$(maybe_add_quiesce "$flags" "$quiesce")"
-            case " $flags " in *" -q "*) if [ "$direction" = push ]; then quiesce_agent_check "$ds_path" "[dataset:$ds_path] tier=$tier"; fi ;; esac
+            case " $flags " in *" -q "*) if [ "$direction" = push ]; then quiesce_agent_check "$ds_path" "[dataset:$ds_path] tier=$tier" "$qskip"; fi ;; esac
             # MIRROR (-M, owner 2026-10-06: "synchro jako lustro"). The pull
             # itself makes the target hold what the source holds, so this
             # tier's own prune of the target would be a SECOND retention
@@ -3064,6 +3110,10 @@ build_snaponly_section() {
             resolve_field_v quiesce quiesce "$sec" "$tmpl" defaults || quiesce=""
             [ -n "$quiesce" ] || quiesce="$(settings_get quiesce "")"
             lint_quiesce "$quiesce" "$tctx" pull
+            local qskip
+            resolve_field_v qskip quiesce_skip "$sec" || qskip=""
+            qskip="$(quiesce_skip_norm "$qskip" "$tctx")" || exit 1
+            quiesce="$(quiesce_with_skip "$quiesce" "$qskip" "$tctx")" || exit 1
             local flags=""
             [ -n "$rec_flag" ] && flags="$rec_flag"
             flags="$(maybe_add_quiesce "$flags" "$quiesce")"
@@ -4496,8 +4546,8 @@ pve_guest_id() {   # <dataset> -> the guest id of vm-N-disk-M / subvol-N-disk-M
 # whether the agent answers inside the guest is still found by the run. A remote source (pull)
 # is not reachable from here; a container has no agent and is not named.
 declare -gA QUIESCE_AGENT_SEEN=()
-quiesce_agent_check() {   # <local dataset> <context>
-    local ds="$1" d id conf a bad="" pdir="${QUIESCE_PVE_DIR:-/etc/pve}"
+quiesce_agent_check() {   # <local dataset> <context> [quiesce_skip]
+    local ds="$1" d id conf a bad="" unread="" pdir="${QUIESCE_PVE_DIR:-/etc/pve}" skip=" ${3//,/ } "
     [ -d "$pdir/qemu-server" ] || return 0
     [ -z "${QUIESCE_AGENT_SEEN["$ds"]+x}" ] || return 0
     QUIESCE_AGENT_SEEN["$ds"]=1
@@ -4505,11 +4555,17 @@ quiesce_agent_check() {   # <local dataset> <context>
         id="$(pve_guest_id "$d")" || continue
         conf="$pdir/qemu-server/$id.conf"
         [ -f "$conf" ] || continue
-        case " $bad " in *" $id "*) continue ;; esac
-        a="$(sed -n '/^\[/q; s/^agent:[[:space:]]*//p' "$conf" | head -1)"
+        case " $bad $unread $skip " in *" $id "*) continue ;; esac
+        # #P12 (2026-12-20): run as the delegated account, /etc/pve/qemu-server/*.conf is
+        # 0640 root:www-data -- unreadable is NOT "no agent" (VM 100 had one and was named).
+        if ! a="$(sed -n '/^\[/q; s/^agent:[[:space:]]*//p' "$conf" 2>/dev/null)"; then
+            unread="${unread:+$unread }$id"; continue
+        fi
+        a="${a%%$'\n'*}"
         case ",$a," in ,1,*|*,enabled=1,*) ;; *) bad="${bad:+$bad }$id" ;; esac
     done < <(zfs list -H -o name -r "$ds" 2>/dev/null)
-    [ -z "$bad" ] || warn "$2: quiesce is set, but VM $bad has no qemu-guest-agent enabled ('agent:' in $pdir/qemu-server/ID.conf) -- the run cannot freeze it: it takes a crash-consistent '_crash_' snapshot (rc 8), with ',strict' none. Fix: qm set ID --agent enabled=1, the agent installed in the guest, the VM restarted"
+    [ -z "$bad" ] || warn "$2: quiesce is set, but VM $bad has no qemu-guest-agent enabled ('agent:' in $pdir/qemu-server/ID.conf) -- the run cannot freeze it: it takes a crash-consistent '_crash_' snapshot (rc 8), with ',strict' none. Fix: qm set ID --agent enabled=1, the agent installed in the guest, the VM restarted; or leave that VM unfrozen: zfs-backup.sh quiesce-skip RELATIONSHIP --vm=ID"
+    [ -z "$unread" ] || echo "gen-cron.sh: note: $2: the agent setting of VM $unread was NOT checked -- $pdir/qemu-server/ID.conf is not readable by $(id -un 2>/dev/null || echo this account) (root reads it); the run itself asks the guest" >&2
     return 0
 }
 pve_guard_mark() {   # <host, "" = this one> <dataset> <engine flags> <section> <template>
