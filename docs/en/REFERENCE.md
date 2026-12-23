@@ -1581,8 +1581,10 @@ that share, or with the share not measured, the guest is not asked. In every oth
 as before, and its line says what was checked and why it proved nothing. The reasons are: no
 agent, no event, over the cap, too little new data, the share of new data not measured, not Windows, the VM not running here, not a
 disk of that VM, an expired local entry, a bad line, or the file missing or not trusted. A remote
-entry (a "snapshots on the source only" relationship) is checked only against this host's hours
-entries named `ACCOUNT@HOST:DATASET`, as `pairs.tsv` names it; no guest is asked. `--plan` shows the same.
+entry (a "snapshots on the source only" relationship) is checked here only against this host's hours
+entries named `ACCOUNT@HOST:DATASET`, as `pairs.tsv` names it; no guest is asked. When such a
+dataset is a VM disk (`vm-<id>-disk-<n>`), the guard then asks for its source's verdict (below).
+`--plan` shows the same.
 
 A replica on a collector (a zvol `vm-<id>-disk-<n>` that is no VM's disk here) is judged by its
 source (REV-20261216-B30). Each run, with or without a config, the guard on a host judges the
@@ -1602,6 +1604,12 @@ Otherwise the alarm goes out, and its line names the reason: `werdykt źródła:
 snapshot, the pair waits one run (`growth-guard/defer`), then alarms; a pair whose end snapshot
 is older than 2 days alarms at once. Two lines for one end snapshot make the source file bad.
 
+A VM disk of a "snapshots on the source only" relationship follows the same rules (#A6). The
+guard reads the source's file over ssh with the options of that relationship's retention line
+(account, key, host-key checking, port), and the dataset name must be exactly the same. Any other
+dataset of such a source (a container, a file share) never has a verdict: its pair is not asked
+about, and unless an hours entry covers it, it alarms at once.
+
 Every judged pair of at least `min_mib` adds one line to
 `/var/lib/zfs-snapshot-all/growth-guard/pairs.tsv` (the last 20000 kept). The columns are: run
 (epoch, shared by one run), dataset, snapshot, window start and end, L, C, rate, median rate,
@@ -1614,7 +1622,7 @@ reads them yet. `--plan` writes none.
 | verb | does |
 |---|---|
 | `list` | both files, each line with its source (`repo`, `lokalny`) |
-| `add ID --event='LOG\|PROVIDER\|ID[,ID]' --cap=MiB --why=TEXT [--min-new=PCT] [--expires=YYYY-MM-DD]` | adds the cause to `/etc/zfs-snapshot-all/growth-known.local.tsv`; the guard's next run uses it. The entry is valid through `--expires`, by default 30 days; then it proves nothing, and `list` and the alarm mark it expired. Prints the line to report for `hostscripts/growth-known.tsv`, without the date; a release takes it to every host. Refuses an ID that exists (also expired), a past date and a field outside its shape. PROVIDER may hold `$` (a named SQL Server instance logs as `MSSQL$<instance>`), not a quote |
+| `add ID --event='LOG\|PROVIDER\|ID[,ID]' --cap=MiB --why=TEXT [--min-new=PCT] [--expires=YYYY-MM-DD]` | adds the cause to `/etc/zfs-snapshot-all/growth-known.local.tsv`; the guard's next run uses it. The entry is valid through `--expires`, by default 30 days; then it proves nothing, and `list` and the alarm mark it expired. Prints the line to report for `hostscripts/growth-known.tsv`, without the date; a release takes it to every host. Refuses an ID that exists (also expired), a past date and a field outside its shape (the cap: up to 7 digits, no leading zero). PROVIDER may hold `$` (a named SQL Server instance logs as `MSSQL$<instance>`), not a quote |
 | `add ID --dataset=DATASET --hours=HH-HH --cap=MiB --why=TEXT [--min-new=PCT] [--expires=YYYY-MM-DD]` | a local entry for one dataset of this host, of any kind (a container, a Linux VM): a pair of that dataset lying wholly inside those hours of one local day (`00`..`24`, start before end) and under the cap proves the cause; no guest is asked. Outside the hours or over the cap the pair alarms as before. The entry stays on this host: nothing to report, and the same line in `hostscripts/growth-known.tsv` is bad. Refuses a dataset this host does not have. DATASET may also be a remote source's, `ACCOUNT@HOST:DATASET` as `pairs.tsv` names it: the account and host must belong to a relationship in this host's configs whose root is that dataset or, recursive, above it, and the dataset must exist on that source (read over that relationship's ssh options; no other host is contacted). The hours are checked to the second: an end at 04:00:59 is outside `02-04`, an end at exactly midnight is inside `..-24`. The entry always ends: a line in the local file without an expiry is bad |
 | `remove ID` | removes a local entry; an entry of the repository file is removed by a release |
 | `diagnose DATASET@SNAPSHOT` | changes nothing: the pair ending at SNAPSHOT (window, size), the largest pair of that dataset in the last 8 days (for a cap), each cause with its verdict (an hours entry for any dataset), and the guest's System and Application events in that window grouped by provider and ID, to find a new cause. `ACCOUNT@HOST:DATASET@SNAPSHOT` reads a remote source's pair through its relationship, as `add` does; there only the hours entries are shown |

@@ -1600,9 +1600,10 @@ na prawdziwym ataku. Przy mniejszym udziale albo bez pomiaru gościa się nie py
 alarm idzie jak dotąd. Jego linia mówi, co sprawdzono i czemu niczego to nie dowiodło. Możliwe
 powody: brak agenta, brak zdarzenia, ponad pułap, za mało nowych danych, brak pomiaru nowych danych, nie Windows, VM nie
 działa tutaj, to nie dysk tej VM, wygasły wpis lokalny, zła linia, brak pliku lub plik
-niezaufany. Zdalny wpis (relacja „tylko migawki na źródle”) jest sprawdzany tylko z wpisami
-godzin tego hosta o nazwie `KONTO@HOST:DATASET`, takiej jak w `pairs.tsv`; gość nie jest pytany. `--plan`
-pokazuje to samo.
+niezaufany. Zdalny wpis (relacja „tylko migawki na źródle”) jest tu sprawdzany tylko z wpisami
+godzin tego hosta o nazwie `KONTO@HOST:DATASET`, takiej jak w `pairs.tsv`; gość nie jest pytany.
+Gdy taki dataset jest dyskiem VM (`vm-<id>-disk-<n>`), strażnik pyta potem o werdykt jego źródła
+(niżej). `--plan` pokazuje to samo.
 
 Replikę na kolektorze (zvol `vm-<id>-disk-<n>`, który nie jest tu dyskiem żadnej VM) ocenia jej
 źródło (REV-20261216-B30). W każdym biegu, z configiem albo bez, strażnik hosta ocenia dyski
@@ -1626,6 +1627,11 @@ W przeciwnym razie idzie alarm, a jego linia podaje powód: `werdykt źródła: 
 migawki, para czeka jeden bieg (`growth-guard/defer`), potem idzie alarm; para, której końcowa
 migawka ma ponad 2 dni, alarmuje od razu. Dwie linie dla jednej migawki końcowej psują plik źródła.
 
+Dysk VM z relacji „tylko migawki na źródle” podlega tym samym zasadom (#A6). Strażnik czyta plik
+źródła przez ssh z opcjami linii retencji tej relacji (konto, klucz, sprawdzanie klucza hosta,
+port), a nazwa datasetu musi być dokładnie ta sama. Inny dataset takiego źródła (kontener, udział
+plikowy) nigdy nie ma werdyktu: strażnik o niego nie pyta, a jego para, jeśli nie obejmuje jej wpis godzin, alarmuje od razu.
+
 Każda oceniona para o przyroście co najmniej `min_mib` dopisuje jedną linię do
 `/var/lib/zfs-snapshot-all/growth-guard/pairs.tsv` (zostaje ostatnie 20000). Kolumny: bieg
 (epoka, wspólna dla jednego biegu), dataset, migawka, początek i koniec okna, L, C, tempo,
@@ -1638,7 +1644,7 @@ sygnatury. Na razie nic ich nie czyta. `--plan` niczego tu nie pisze.
 | czasownik | co robi |
 |---|---|
 | `list` | oba pliki, każda linia ze źródłem (`repo`, `lokalny`) |
-| `add ID --event='DZIENNIK\|DOSTAWCA\|ID[,ID]' --cap=MiB --why=OPIS [--min-new=PROCENT] [--expires=RRRR-MM-DD]` | dopisuje przyczynę do `/etc/zfs-snapshot-all/growth-known.local.tsv`; następny bieg strażnika już jej używa. Wpis jest ważny do `--expires`, domyślnie 30 dni; potem niczego nie dowodzi, a `list` i alarm oznaczają go jako wygasły. Drukuje linię zgłoszenia do `hostscripts/growth-known.tsv`, bez daty; wydanie rozsyła ją na wszystkie hosty. Odmawia istniejącego ID (także wygasłego), daty z przeszłości i pola o złym kształcie. DOSTAWCA może zawierać `$` (nazwana instancja SQL Server pisze jako `MSSQL$<instancja>`), apostrofu nie |
+| `add ID --event='DZIENNIK\|DOSTAWCA\|ID[,ID]' --cap=MiB --why=OPIS [--min-new=PROCENT] [--expires=RRRR-MM-DD]` | dopisuje przyczynę do `/etc/zfs-snapshot-all/growth-known.local.tsv`; następny bieg strażnika już jej używa. Wpis jest ważny do `--expires`, domyślnie 30 dni; potem niczego nie dowodzi, a `list` i alarm oznaczają go jako wygasły. Drukuje linię zgłoszenia do `hostscripts/growth-known.tsv`, bez daty; wydanie rozsyła ją na wszystkie hosty. Odmawia istniejącego ID (także wygasłego), daty z przeszłości i pola o złym kształcie (pułap: do 7 cyfr, bez zera na początku). DOSTAWCA może zawierać `$` (nazwana instancja SQL Server pisze jako `MSSQL$<instancja>`), apostrofu nie |
 | `add ID --dataset=DATASET --hours=GG-GG --cap=MiB --why=OPIS [--min-new=PROCENT] [--expires=RRRR-MM-DD]` | wpis lokalny dla jednego datasetu tego hosta, dowolnego rodzaju (kontener, VM z Linuksem): para tego datasetu leżąca w całości w tych godzinach jednej doby czasu lokalnego (`00`..`24`, początek przed końcem) i poniżej pułapu dowodzi przyczyny; gość nie jest pytany. Poza godzinami albo ponad pułapem para alarmuje jak dotąd. Wpis zostaje na tym hoście: nie ma linii zgłoszenia, a ta sama linia w `hostscripts/growth-known.tsv` jest zła. Odmawia datasetu, którego host nie ma. DATASET może być też datasetem źródła zdalnego, `KONTO@HOST:DATASET`, tak jak nazywa go `pairs.tsv`: konto i host muszą należeć do relacji z configów tego hosta, której korzeń to ten dataset albo, rekurencyjnie, jego przodek, a dataset musi istnieć na tym źródle (odczyt przez ssh z opcjami tej relacji; z żadnym innym hostem strażnik się nie łączy). Godziny są sprawdzane co do sekundy: koniec o 04:00:59 jest poza `02-04`, koniec dokładnie o północy mieści się w `..-24`. Wpis zawsze wygasa: linia w pliku lokalnym bez daty ważności jest zła |
 | `remove ID` | usuwa wpis lokalny; wpis z pliku repo usuwa wydanie |
 | `diagnose DATASET@MIGAWKA` | niczego nie zmienia: para kończąca się na MIGAWCE (okno, rozmiar), największa para tego datasetu z ostatnich 8 dni (do doboru pułapu), werdykt każdej przyczyny (wpis godzin dla każdego datasetu) i zdarzenia gościa z dzienników System i Application w tym oknie, pogrupowane po dostawcy i ID, żeby znaleźć nową przyczynę. `KONTO@HOST:DATASET@MIGAWKA` czyta parę źródła zdalnego przez jego relację, jak `add`; tam pokazuje tylko wpisy godzin |
