@@ -199,10 +199,10 @@ XARGS=(); B_XRAW=(); B_XPAIR=()
 # Dwie drogi, jeden czasownik: nowy nośnik (pula i baza do wpisania) albo kolejny dysk
 # TEJ repliki (rotacja: ta sama pula i baza, brama rozróżnia dyski po GUID).
 # 0 = przygotowano (PREP_DST), 1 = wstecz.
-prep_media() {   # <pula> <baza> -> PREP_DST, PREP_GUID ; 0 = sformatowany, 1 = wstecz
+prep_media() {   # <pula> <baza> [add] -> PREP_DST, PREP_GUID ; 0 = sformatowany, 1 = wstecz
     # P5 (właściciel 2026-10-09): bez pytań o nazwy -- pula nazywa się sama (<host>-<replika>
     # albo pula tej repliki), baza "replica" (kolejny dysk: baza repliki). Dysk pamiętany po ID puli (GUID).
-    local pool="$1" base="$2" items=() id sz model serial onit pg dev
+    local pool="$1" base="$2" items=() id sz model serial onit pg pp dev ttl txt
     info "$(Tv 'Replika $NAME -- nośnik' '$NAME' "$NAME")" "$(T 'Szukam dysków, których nic nie używa...')"
     "$ZB" prepare-media --list >"$TMPD/disks.tsv" 2>"$TMPD/disks.err" || :
     # Dysk z pulą INNEJ repliki nie jest do formatowania -- ta sama reguła co na liście
@@ -210,20 +210,26 @@ prep_media() {   # <pula> <baza> -> PREP_DST, PREP_GUID ; 0 = sformatowany, 1 = 
     # („UWAGA: ma pulę pve10-usb9”), jeden Enter od wyczyszczenia cudzej repliki.
     local others=""
     [ -s "$TMPD/rep.tsv" ] && others="$(awk -F'\t' -v n="$NAME" '$1!=n && $3!="-" {split($3,a,"/"); printf "|%s|", a[1]}' "$TMPD/rep.tsv")"
-    while IFS=$'\t' read -r id sz model serial onit pg; do
+    while IFS=$'\t' read -r id sz model serial onit pg pp; do
         [ -n "$id" ] || continue
-        case "$onit" in zfs:*) case "$others" in *"|${onit#zfs:}|"*) continue ;; esac ;; esac
+        # Kilka partycji = lista po przecinku: pula innej repliki chowa dysk, gdziekolwiek stoi.
+        local _e _mine=""
+        for _e in ${onit//,/ }; do
+            case "$_e" in zfs:*) case "$others" in *"|${_e#zfs:}|"*) continue 2 ;; esac ;; esac
+            [ "$_e" != "zfs:$pool" ] || _mine="$_e"
+        done
+        [ -z "$_mine" ] || onit="$_mine"
         # B25 (wlasciciel 2026-12-16, lab .92): dysk zapisany juz w TEJ replice (ID puli w
         # GUIDS) byl na liscie tylko z "UWAGA: ma pulę <pula>" -- nazywamy go wprost.
         local _own=""
         if [ "$onit" = "zfs:$pool" ] && [ -n "$GUIDS" ]; then
             local _g
-            for _g in ${pg//,/ }; do case ",$GUIDS," in *",$_g,"*) _own="$_g" ;; esac; done
+            for _g in ${pp//,/ }; do case "$_g" in "$pool="*) _g="${_g#*=}"; case ",$GUIDS," in *",$_g,"*) _own="$_g" ;; esac ;; esac; done
         fi
         # #90 (lab 2026-12-03): a disk with a file system said only "ma: ext4" -- the same
         # warning as a pool: formatting erases it.
         if [ -n "$_own" ]; then onit="$(T 'UWAGA: dysk TEJ repliki, kasuje jej kopie; ID %s' "$_own")"
-        else case "$onit" in -) onit="$(T 'pusty')" ;; zfs:*) onit="$(T 'UWAGA: ma pulę %s' "${onit#zfs:}")" ;; *) onit="$(T 'UWAGA: ma %s -- zostanie skasowany' "$onit")" ;; esac
+        else case "$onit" in -) onit="$(T 'pusty')" ;; *unreadable*) onit="$(T 'UWAGA: nie da się odczytać, mogą na nim być kopie')" ;; zfs:*) onit="$(T 'UWAGA: ma pulę %s' "${onit#zfs:}")" ;; *) onit="$(T 'UWAGA: ma %s -- zostanie skasowany' "$onit")" ;; esac
         fi
         items+=("$id" "$(clip_label "$sz  $model  $serial  ($onit)" $((W - 12)))")
     done <"$TMPD/disks.tsv"
@@ -232,10 +238,41 @@ prep_media() {   # <pula> <baza> -> PREP_DST, PREP_GUID ; 0 = sformatowany, 1 = 
         return 1
     fi
     geom
-    wt --title "$(Tv 'Replika $NAME -- który dysk sformatować?' '$NAME' "$NAME")" --ok-button "$(T Dalej)" --cancel-button "$(T Wstecz)" --notags \
-       --menu "$(T 'Dyski, których nic nie używa. Wybrany zostanie WYCZYSZCZONY.')" "$(fit $((${#items[@]} / 2 + 3)))" "$W" "$((${#items[@]} / 2))" \
+    # Okno mówi, co się stanie: przy "Dodaj dysk" jest droga bez kasowania (B45 N1).
+    ttl="$(Tv 'Replika $NAME -- który dysk sformatować?' '$NAME' "$NAME")"; txt="$(T 'Dyski, których nic nie używa. Wybrany zostanie WYCZYSZCZONY.')"
+    if [ "${3:-}" = add ]; then
+        ttl="$(Tv 'Replika $NAME -- który dysk dodać?' '$NAME' "$NAME")"
+        txt="$(T 'Dyski, których nic nie używa. Dysk z pulą tej repliki można dodać bez kasowania; inny będzie sformatowany (zapytam).')"
+    fi
+    wt --title "$ttl" --ok-button "$(T Dalej)" --cancel-button "$(T Wstecz)" --notags \
+       --menu "$txt" "$(fit $((${#items[@]} / 2 + 4)))" "$W" "$((${#items[@]} / 2))" \
        "${items[@]}" || return 1
     dev="$WT_OUT"
+    # #Z20261224-1 (2026-12-24): dysk sformatowany, a zapis repliki się nie udał -- pula tej
+    # repliki już na nim jest, brakuje tylko jej ID. Dodanie nie wymaga drugiego kasowania.
+    # ID tylko z pary "pula=ID" (kolumna 7): obca pula na drugiej partycji ma własne ID (B45 F2).
+    # Pula bez ID albo z dwoma ID, i dysk, którego nie da się odczytać: nic nie dodajemy, a
+    # formatowanie wymaga osobnego "tak" (domyślnie Wstecz).
+    local row have unsure=0
+    row="$(awk -F'\t' -v d="$dev" '$1 == d {print "," $5 "\t" $7; exit}' "$TMPD/disks.tsv")"
+    have="$(printf '%s' "${row#*$'\t'}" | tr ',' '\n' | awk -v p="$pool=" 'index($0, p) == 1 {print substr($0, length(p) + 1)}' | sort -u)"
+    case "${row%%$'\t'*}," in *",unreadable,"*) unsure=1 ;; *",zfs:$pool,"*) [ -n "$have" ] || unsure=1 ;; esac
+    case "$have" in *[!0-9]*) unsure=1 ;; esac
+    [ -n "$row" ] || unsure=1
+    if [ "$unsure" -eq 1 ]; then
+        wt --title "$(Tv 'Replika $NAME -- dysk nierozpoznany' '$NAME' "$NAME")" --defaultno --yes-button "$(T 'Sformatuj mimo to')" --no-button "$(T Wstecz)" \
+           --yesno "$(T 'Nie udało się odczytać, co jest na tym dysku, albo czyja jest jego pula.\nMogą na nim być kopie. Do repliki nic nie dodano.\n\nSformatować go mimo to?')" 12 "$W" || return 1
+    elif [ "${3:-}" = add ] && [ -n "$have" ]; then
+        case ",$GUIDS," in *",$have,"*) ;; *)
+            wt --title "$(Tv 'Replika $NAME -- dysk jest już przygotowany' '$NAME' "$NAME")" --yes-button "$(T 'Dodaj bez kasowania')" --no-button "$(T 'Sformatuj')" \
+               --yesno "$(T 'Na tym dysku jest już pula o nazwie dysku tej repliki (ID %s),\nale replika jej nie zna. Dodać go tak, jak jest?\n\nNic nie zostanie skasowane. Zawartość dysku sprawdzi pierwsza kopia.' "$have")" 12 "$W"
+            case $? in
+                0) PREP_DST="$pool/$base"; PREP_GUID="$have"; return 0 ;;
+                1) ;;
+                *) return 1 ;;
+            esac ;;
+        esac
+    fi
     # W19(b) (właściciel 2026-10-11, "ma być proste"): jedno pytanie, domyślnie Tak.
     # Kolejny dysk puli, która ma już klucz, jest szyfrowany tym samym kluczem bez pytania
     # -- dyski jednej repliki muszą dać się czytać tak samo.
@@ -658,6 +695,7 @@ disk_del() {   # -> 0 dysk wypisany z GUIDS, 1 Wstecz
 }
 disk_add() {   # -> 0 nowy dysk sformatowany i dopisany do GUIDS, 1 Wstecz
     local cur="${DST%%/*}" g
+    local g0="$GUIDS"   # Wstecz oddaje listę ID bez zmian
     # Replika sprzed zapisu ID (P5) ma pustą listę: dopisane byłoby TYLKO nowe ID,
     # a jej stary dysk zostałby odrzucony jako obcy (W11, pve9b 2026-10-11).
     if [ -z "$GUIDS" ]; then
@@ -669,7 +707,7 @@ disk_add() {   # -> 0 nowy dysk sformatowany i dopisany do GUIDS, 1 Wstecz
                --yesno "$(Tv 'Replika '\''$NAME'\'' nie ma jeszcze zapisanych ID dysków, a jej obecny dysk jest odłączony.\nPo dodaniu nowego dysku stary będzie odrzucany jako obcy -- dodasz go, gdy go podłączysz\n(zmiana repliki, nośnik, wybór obecnego dysku).' '$NAME' "$NAME")" 11 "$W" || return 1
         fi
     fi
-    prep_media "$cur" "${DST#*/}" || return 1
+    prep_media "$cur" "${DST#*/}" add || { GUIDS="$g0"; return 1; }
     add_guid "$PREP_GUID"
     wt --title "$(T 'Kolejny dysk gotowy')" --msgbox "$(Tv 'Dysk dopisany do repliki '\''$NAME'\'' (ID puli $PREP_GUID).\nDyski są równorzędne: replika kopiuje na ten, który jest podłączony.\nPodłączaj JEDEN naraz. Zapisze się po kliknięciu Uruchom w planie.\nKopia na ten dysk ruszy o porze z harmonogramu; uruchamianie po włożeniu (jeśli włączone) zadziała przy następnym włożeniu dysku.' '$NAME' "$NAME" '$PREP_GUID' "$PREP_GUID")" 13 "$W"
     return 0
@@ -719,7 +757,7 @@ edit_menu() {    # -> step ustawiony na pierwszy krok pozycji (albo exit)
         else CARD_ACT_LABELS=("$(T 'Zapisz zmiany (brak zmian)')"); fi
         # #S3 pkt 4: dysk dodaje się i usuwa z tej karty, nie dwa poziomy niżej (Nośnik).
         if [ "$MEDIA" = removable ] && [ -n "$DST" ]; then
-            CARD_ACT_TAGS+=(dodaj); CARD_ACT_LABELS+=("$(T 'Dodaj dysk (podłączony zostanie sformatowany)')…")
+            CARD_ACT_TAGS+=(dodaj); CARD_ACT_LABELS+=("$(T 'Dodaj dysk (nowy zostanie sformatowany)')…")
             case "$GUIDS" in *,*) CARD_ACT_TAGS+=(usun); CARD_ACT_LABELS+=("$(T 'Usuń dysk z repliki (dane na nim zostają)')…") ;; esac
         fi
         CARD_ACT_TAGS+=(restart)
@@ -996,7 +1034,7 @@ PYEOF
         elif [ "$MEDIA" = removable ] && [ -n "$cur" ]; then
             # W12 (właściciel 2026-10-11): dwie pozycje i nic więcej. Zepsuty dysk =
             # Usuń dysk, potem Dodaj dysk (dodanie i tak formatuje).
-            items+=(__add__ "$(T 'Dodaj dysk (podłączony zostanie sformatowany)')")
+            items+=(__add__ "$(T 'Dodaj dysk (nowy zostanie sformatowany)')")
             # Ostatniego dysku się nie usuwa -- replika bez dysku to "Usuń replikę".
             case "$GUIDS" in *,*) items+=(__del__ "$(T 'Usuń dysk z repliki (dane na nim zostają)')") ;; esac
         fi
