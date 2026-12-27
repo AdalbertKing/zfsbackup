@@ -6,6 +6,21 @@ when they change how the tool is used.
 
 ## [Unreleased]
 
+## [1.0.82] — 2026-12-27
+
+### Growth alarm: which files changed inside a Windows VM's disk (A8)
+
+- The alarm of the growth guard about a VM disk now estimates, for Windows: how many files are new and
+  how many changed or renamed, the folders and extensions with most of them, and the largest ones.
+  It works on every host that has the disk's snapshots, also when the VM runs elsewhere, and for a
+  "snapshots on the source only" relationship over its own ssh.
+- It is read from the changed blocks (`zfs send -i`): nothing is mounted, no device of the guest
+  appears on the host, no property changes. It decides nothing, and the alarm goes out as before.
+- It matches file records by their dates, so the numbers are approximate: a record can be counted twice
+  (two volumes, a disk image inside the guest) or missed. Contents and removed files are not checked.
+  Linux guests, BitLocker and encrypted copies without a key: no list, but a line saying why. Tried on
+  an NTFS disk written by `ntfs-3g` in the lab and read once from a disk written by Windows.
+
 ## [1.0.81] — 2026-12-27
 
 ### Browsing a VM disk's snapshot no longer hands the guest's partitions to the host (A8, REV-20261227-B46)
