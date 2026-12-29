@@ -1356,6 +1356,14 @@ relations_render() {
         timeout --foreground 120 "$zb" status --json > "$DG_RD/status.json" 2>/dev/null
         timeout --foreground 300 "$zb" monitor --json > "$DG_RD/monitor.json" 2>/dev/null
     fi
+    # #Z20261229-1 (d): a replica run whose disk is not in the server ends rc 0 on purpose (a disk
+    # in a safe must not alarm), and the report called it a good run: "0 bledow, aktualne" on a
+    # night without a copy. job-stats already tells such a run (rc -4) for the GUI; asked only
+    # when a replica ran in the window. No answer: the run is said to be unverified, never good.
+    if [ -n "$zb" ] && grep -qE '^J[[:space:]]([^[:space:]]+ )?replica copy \(' "$DG_RD/jobs.tsv" 2>/dev/null; then
+        ZFS_CRON_LOGS="${CRON_LOGS# }" timeout --foreground 120 "$zb" job-stats --json --vol-cache=3600 \
+            --runs=$(( ( $(date +%s) - $(date -d "$_DSTART" +%s) ) / 3600 + 1 )) > "$DG_RD/runs.json" 2>/dev/null
+    fi
     printf '%s\n' "$SKIP_ROWS" > "$DG_RD/skip.tsv"
     # #6: what runs NOW -- the last start of a label that a live zfs-job.sh carries. A first copy
     # of days has no END yet, and its relation read "0 biegów, aktualne". label<TAB>start
@@ -1793,6 +1801,29 @@ for k, c in found.items():
 for k, (t, c) in past.items():
     jobs[k]["past"] = u"%s: %s" % (when(t), c)
 
+# #Z20261229-1 (d): replica runs that found no disk (rc -4 of job-stats): counted, the newest one,
+# and the newest run that did copy. "absent" = the last run found no disk. REV-20261229-B48 F1:
+# "unsure" = the last run ended well by its rc, but job-stats did not answer for that very run
+# (failed, timed out, cut); rc 0 alone does not say that anything was copied.
+WIN_START = time.strftime("%Y-%m-%d", time.localtime(time.time() - (DAYS - 1) * 86400))
+for r in sorted(((js("runs.json") or {}).get("runs") or []), key=lambda r: r.get("end") or ""):
+    j = jobs.get(r.get("label"))
+    if j is None or (r.get("end") or "") < WIN_START or str(r.get("rc")) == "75":
+        continue
+    j["told"] = r["end"][:16].replace("T", " ")
+    j["absent"] = str(r.get("rc")) == "-4"
+    if j["absent"]:
+        j["nodisk"] = j.get("nodisk", 0) + 1
+        j["nodisk_at"] = r["end"][:16].replace("T", " ")
+    elif str(r.get("rc")) in ("0", "8"):
+        j["copied"] = r["end"][:16].replace("T", " ")
+for k, j in jobs.items():
+    j["unsure"] = bool(re.match(r"^(\S+ )?replica copy \(", k)) and j["rc"] in ("0", "8") and j.get("told") != j["lw"]
+    if j["unsure"]:
+        j["absent"] = False
+    if j.get("nodisk") and not j["f"]:
+        j["past"] = u"bez dysku w serwerze: %d z %d biegów, ostatnio %s" % (j["nodisk"], j["n"], when(j["nodisk_at"]))
+
 def src_name(d):
     """A remote source 'account@host:dataset' as 'dataset na host': in the mail the first
     form reads as an address, and the mail client made it a mailto link (chello 2026-11-25)."""
@@ -1847,10 +1878,14 @@ for x in rels.values():
     worst = mons[0] if mons else None
     wv = worst.get("verdict") if worst else None
     okj = [j for j in live if j["rc"] in ("0", "8") and not j["task"].startswith(("czyszczenie", "monitor"))]
-    x["newest"] = max((j["lw"] for j in okj), default="")
+    # a run without its disk copied nothing: the newest copy is the last run that did
+    x["newest"] = max((j.get("copied", "") if j.get("nodisk") or j["unsure"] else j["lw"] for j in okj), default="")
+    absent = [j for j in live if j.get("absent")]
+    unsure = [j for j in live if j["unsure"]]
     if not x["newest"]:
         # No run of the window succeeded: the newest snapshot the monitor saw, if any.
-        seen = [re.search(r"newest=\S*?(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)", m.get("reason") or "") for m in mons]
+        # A replica's monitor (the gate's age) says it as "last_current=2026-12-29 15:22".
+        seen = [re.search(r"(?:newest=\S*?|last_current=)(\d{4}-\d\d-\d\d)[_ ](\d\d)[-:](\d\d)", m.get("reason") or "") for m in mons]
         x["newest"] = max(("%s %s:%s" % g.groups() for g in seen if g), default="")
     # #25 (a firm's report 2026-11-25): a copy running since yesterday had NAJNOWSZA "-". When
     # nothing newer finished, the column says since when the running copy runs.
@@ -1918,6 +1953,11 @@ for x in rels.values():
         # with what runs, and is not an error and not "needs attention". Whether the running
         # copy moves is the monitor's question, not this line's.
         x["rank"], x["state"] = 0, u"trwa poprzedni bieg (%s)" % (skip[0]["err"] or u"następny pominięty")
+    elif unsure:
+        x["rank"], x["state"] = 1, u"bieg %s niesprawdzony: nie wiadomo, czy był dysk" % when(unsure[0]["lw"])
+    elif absent:
+        # Said, not "needs attention": a disk kept outside is normal, and its age has a monitor.
+        x["rank"], x["state"] = 1, u"kopia pominięta %s: brak dysku w serwerze" % when(absent[0]["nodisk_at"])
     else:
         x["rank"], x["state"] = 0, "aktualne"
 
@@ -2073,12 +2113,14 @@ def added(js):
     if not known:
         return "?"
     return (u"co najmniej " if len(known) < len(js) else "") + human(sum(known))
+nodisk = sum(j.get("nodisk", 0) for x in order for j in x["jobs"])
 span = u"Tydzień" if DAYS == 7 else u"Ostatnie %d dni" % DAYS
 out.append("")
 # "dopisane" only where something is copied: on a host of snapshots only it is always 0B.
-out.append(u"%s: %d %s, %d %s%s%s." % (
+out.append(u"%s: %d %s, %d %s%s%s%s." % (
     span, runs, plural(runs, "bieg", "biegi", u"biegów"), fails, plural(fails, u"błąd", u"błędy", u"błędów"),
     (" (%d %s)" % (frel, plural(frel, "relacja", "relacje", "relacji"))) if frel else "",
+    (u", %d bez dysku repliki" % nodisk) if nodisk else "",
     (", dopisane %s" % added(copies)) if copies else ""))
 # the full host name, as in the subject: two sites can each have a "pve1", and the
 # reader saving both attachments must not overwrite one with the other
@@ -2114,7 +2156,7 @@ for x in order:
                 cls(j), h(j["task"]), h(obj(j)),
                 h(when(j["lw"])) + ("" if j["rc"] in ("0", "") else " " + h(rc_text(j["rc"]))), j["n"], ("%d / %d" % (j["f"], j["w"])) if j["w"] else "%d" % j["f"],
                 h(j["vol"]) if copy else "-", h(j["rate"]) if copy else "-", h(j["dlast"]),
-                h(dfmt(j["avg"])), h(dfmt(j["max"] if dfmt(j["avg"]) != "-" else -1)), h(j["err"]) if cls(j) in ("err", "skip") else h(j.get("past") or "") if j["f"] else ""))
+                h(dfmt(j["avg"])), h(dfmt(j["max"] if dfmt(j["avg"]) != "-" else -1)), h(j["err"]) if cls(j) in ("err", "skip") else h(j.get("past") or "") if j["f"] or j.get("nodisk") else ""))
             if copy:
                 for d in j["ds"]:
                     rows.append(u"<tr class='ds'><td></td><td class='o'>&nbsp;&nbsp;%s</td><td></td><td>%s</td><td></td><td>%s</td>"
