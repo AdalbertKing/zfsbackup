@@ -51,6 +51,7 @@
 !/install.sh
 !/lib-backup-common.sh
 !/lib-cron.sh
+!/lib-joblist.sh
 !/lib-mail.sh
 !/lib-pairing.sh
 !/lib-profile.sh
