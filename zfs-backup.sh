@@ -548,6 +548,11 @@ as before); the GUI sends --replace with its whole form:
                                     reads was deleted and created again) starts again
                                     on the same disk: a full copy NEXT to the old one,
                                     which is destroyed only after the new one succeeded.
+  zfs-backup.sh replica-module NAME [new|old] [--install] [--yes]
+                                    Which module runs this replica (design A10). Without
+                                    new|old it says the current one. The same disks,
+                                    bookmarks and records serve both, so it can be put
+                                    back at any time between two copies.
   zfs-backup.sh replica-orphans NAME
                                     Copies on the replica's medium that no source of the
                                     replica feeds any more (a source removed from the
@@ -6589,7 +6594,9 @@ gencron_as_target_run() {   # <args...>
     )
     # The foreign-protection report (REV-20261024-174) travels to the account's gen-cron.
     [ -n "${GEN_CRON_FOREIGN_REPORT:-}" ] && envv+=("GEN_CRON_FOREIGN_REPORT=$GEN_CRON_FOREIGN_REPORT")
-    if command -v runuser >/dev/null 2>&1; then
+    if [ "$(id -un)" = "$u" ]; then      # the account itself, from its own cron: runuser is for root only
+        env "${envv[@]}" bash "$account_gencron" "$@"
+    elif command -v runuser >/dev/null 2>&1; then
         runuser --user "$u" -- env "${envv[@]}" bash "$account_gencron" "$@"
     else
         # su has no argv-passing form, so every argument is quoted explicitly.
@@ -6603,7 +6610,8 @@ gencron_as_target_run() {   # <args...>
 # `test -r` AS the account. Modes alone cannot answer it: group membership,
 # ACLs and every parent directory on the path all get a vote.
 runuser_test_r() {   # <user> <path>
-    if command -v runuser >/dev/null 2>&1; then
+    if [ "$(id -un)" = "$1" ]; then test -r "$2"
+    elif command -v runuser >/dev/null 2>&1; then
         runuser --user "$1" -- test -r "$2"
     else
         su -s /bin/bash "$1" -c "$(printf '%q ' test -r "$2")"
@@ -7130,6 +7138,11 @@ atomic_replace_and_install() {
         [ ! -e "$realfile" ] || _now=$(cksum < "$realfile" 2>/dev/null) || _now="unreadable"
         [ "$_now" = "$ARI_PIN" ] || { rm -f "$workfile"; die "$realfile changed after this edit read it -- another change came first. Nothing was touched; run the command again on the new file."; }
     fi
+    # A10: held until this command ends, so over the rollback too.
+    ( replica_changes_lock "$realfile" "$workfile" ) || { rm -f "$workfile"; die "$realfile and the crontab were not touched"; }
+    replica_changes_lock "$realfile" "$workfile" >/dev/null      # the notes were said above
+    # An account's older checkout does not know the option, and has no such replica.
+    local _rl=""; [ -z "$(replicas_new_in "$workfile")" ] || _rl=--replicas-locked
     local backup="" crontab_backup
     crontab_backup=$(mktemp) || { rm -f "$workfile"; die "mktemp failed for crontab backup"; }
     crontab_for_target > "$crontab_backup" 2>/dev/null
@@ -7147,7 +7160,7 @@ atomic_replace_and_install() {
         rm -f "$workfile" "$backup" "$crontab_backup" 2>/dev/null
         die "could not atomically replace $realfile"
     fi
-    if ! gencron_as_target -c "$realfile" --install; then
+    if ! gencron_as_target -c "$realfile" --install $_rl; then
         warn "gen-cron.sh --install failed after updating $realfile -- restoring both the config file and the crontab to their exact prior state"
         if [ -n "$backup" ]; then
             mv -f "$backup" "$realfile" || warn "CRITICAL: could not restore $realfile from $backup -- fix manually"
@@ -7167,6 +7180,7 @@ atomic_replace_and_install() {
     fi
     [ -n "$backup" ] && rm -f "$backup"
     rm -f "$crontab_backup"
+    replica_config_unlock
     exec {_arl}>&-
 }
 
@@ -7572,7 +7586,9 @@ floor_rank() {   # <keep value> -> comparable integer on stdout
 replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> <recursive 0|1> <media> <notify> <history> [warn] [crit] [passive 0|1]
     local file="$1" name="$2" source="$3" dst="$4" sched="$5" pref="$6" rec="$7" media="$8" notify="$9"
     local history="${10:-}" mwarn="${11:-}" mcrit="${12:-}" passive="${13:-0}" xflags="${14:-}" guids="${15:-}" oninsert="${16:-}" keep="${17:-}" rraw="${18:-0}" vacuum="${19:-}" monoff="${20:-}" fcopy="${21:-}" rotate="${22:-}" rbeep="${23:-}"
-    local tmp sec body got; tmp=$(mktemp) || return 1
+    local tmp sec body got module=""; replica_is_new "$file" "$name" && module=new
+    printf '%s\n' "${REPLICA_CARRY_PAIRS:-}" | grep_q -xF "module"$'\t'"new" && module=new
+    tmp=$(mktemp) || return 1
     sec=$(mktemp) || { rm -f "$tmp"; return 1; }
     # B37 F2 (reviewer 2026-12-20): the section is built here, kept in $body, and the candidate
     # is compared with it before it replaces the config -- a failed read of $sec must refuse,
@@ -7604,6 +7620,8 @@ replica_section_upsert() {   # <file> <name> <source> <dst> <schedule> <prefix> 
         [ -n "$rotate" ] && printf '\trotate_every = %s\n' "$rotate"
         [ -n "$rotate" ] && [ -n "$rbeep" ] && printf '\trotate_beep = %s\n' "$rbeep"
         [ "$rraw" = 1 ] && printf '\traw       = yes\n'
+        # The module (A10) is not a field of this command: an edit keeps it, --replace too.
+        [ "$module" = new ] && printf '\tmodule    = new\n'
         :
     } )" || { rm -f "$tmp" "$sec"; return 1; }
     printf '%s\n' "$body" > "$sec" || { rm -f "$tmp" "$sec"; return 1; }
@@ -7679,8 +7697,28 @@ insert_wait() {
     [ "${#w}" -le 5 ] && [ "$w" -ge 60 ] || w=60
     printf '%s' "$w"
 }
+# replica_line_name <config> <full line> -> the NAME of the replica a rendered line belongs to, or
+# nothing. The label in the line is the section's `notify` when it has one, so it is not always
+# the name: the gate's attach carries the name, and for a fixed replica the config says whose
+# label it is.
+replica_line_name() {
+    local n l lbl hit=""
+    n=$(printf '%s' "$2" | sed -n -E 's/.*zfs-media-gate\.sh attach [^ ;]+ ([A-Za-z0-9._-]+) --dataset .*/\1/p')
+    [ -z "$n" ] || { printf '%s' "$n"; return 0; }
+    lbl=$(printf '%s' "$2" | sed -n -E 's/.*replica copy \(([^)]*)\).*/\1/p')
+    while IFS= read -r n; do
+        l=$(replica_section_read "$1" "$n" | awk -F'\t' '$1 == "notify" { print $2; exit }')
+        [ "${l:-$n}" = "$lbl" ] || continue
+        [ -z "$hit" ] || return 0      # two replicas with one label: not known whose line it is
+        hit="$n"
+    done < <(sed -n -E 's/^[ \t]*\[[ \t]*replica[ \t]*:[ \t]*([A-Za-z0-9._-]+)[ \t]*\].*/\1/p' "$1" 2>/dev/null)
+    printf '%s' "$hit"
+}
+
 cmd_run_replicas() {
     local config="" only="" oninsert=0 inner=0 device="" a ins_label="" ins_guid="" ins_known=0
+    # cron runs an account's lines as that account, and only its own config is meant (unless named).
+    local -a line_ok=(); [ "${1:-}" != --line-ok ] || { shift; line_ok=("$@"); set --; LOCAL_USER="$(id -un)"; }
     for a in "$@"; do
         case "$a" in
             --config=*) config="${a#*=}" ;;
@@ -7700,9 +7738,11 @@ cmd_run_replicas() {
             *)          die "run-replicas: takes no positional arguments" ;;
         esac
     done
+    [ "$inner" -eq 0 ] || [ -n "$config" ] || [ "$(id -u)" -eq 0 ] || LOCAL_USER="$(id -un)"
     local resolver_user; resolver_user="$(cron_target_user)"
     cron_context_resolve adopt "$config" "$resolver_user" "" ""
     config="$CRON_CTX_FILE"
+    [ "${#line_ok[@]}" -eq 0 ] || { replica_line_ok "$config" "${line_ok[@]}"; return $?; }
     [ -r "$config" ] || die "run-replicas: no readable config at $config"
 
     [ "$inner" -eq 0 ] || [ -n "$only" ] || die "run-replicas: --inner needs --name"
@@ -7749,6 +7789,14 @@ cmd_run_replicas() {
         fi
     fi
     local block rc=0 n=0 notmine=0
+    # The label's lock, whoever started this: zfs-job.sh holds the one of ITS label, which an edit
+    # may have changed since. Taken before the config is rendered.
+    if [ "$inner" -eq 1 ]; then
+        replica_label_lock "$config" "$only" -s; rc=$?
+        [ "$rc" -ne 1 ] || { warn "run-replicas: '$only' is being switched, edited or removed now -- this run is skipped"; return 75; }
+        [ "$rc" -eq 0 ] || ! { replica_module_used || replica_is_new "$config" "$only"; } || { warn "run-replicas: the lock of '$only' cannot be opened -- nothing was run"; return 2; }
+        rc=0
+    fi
     # --replica-full: the full commands, never the short `run-replicas --inner`
     # form a long line gets in the crontab (W11) -- that would call itself.
     block="$(gencron_as_target -c "$config" --replica-full)" \
@@ -7762,7 +7810,8 @@ cmd_run_replicas() {
     # commented '#on-insert' copy of its line (gen-cron); a manual run takes the
     # scheduled line and skips that copy, the udev run (--on-insert) takes only
     # the '#on-insert' lines.
-    local lines _sched_labels="" _lbl
+    local lines _sched_labels="" _lbl _nm _known=0
+    [ -z "$only" ] || [ -z "$(replica_section_read "$config" "$only")" ] || _known=1
     lines="$(printf '%s' "$block" | grep -E 'zfs-media-gate\.sh attach|zfs-job\.sh "[^"]* replica copy \(')"
     while IFS= read -r line; do
         case "$line" in "#on-insert "*|'') continue ;; esac
@@ -7773,7 +7822,13 @@ $lines
 EOF
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        [ -z "$only" ] || case "$line" in *"replica copy ($only)"*) ;; *) continue ;; esac
+        _nm=$(replica_line_name "$config" "$line")
+        # By name. By the label, as before, only when no replica has that name, or when the line's
+        # owner is not known.
+        if [ -n "$only" ] && [ "$_nm" != "$only" ]; then
+            [ -z "$_nm" ] || [ "$_known" -eq 0 ] || continue
+            case "$line" in *"replica copy ($only)"*) ;; *) continue ;; esac
+        fi
         _lbl=$(printf '%s' "$line" | sed -n -E 's/.*replica copy \(([^)]*)\).*/\1/p')
         case "$line" in
             "#on-insert "*) [ "$oninsert" -eq 0 ] && [ -n "$_lbl" ] && case "$_sched_labels" in *"|$_lbl|"*) continue ;; esac ;;
@@ -7805,7 +7860,9 @@ EOF
             # The label goes first: a " -- " in it would cut the command in the wrong place.
             _c="$(printf '%s' "$_c" | sed -E 's/^[^"]*"[^"]*"//')"
             case "$_c" in *" -- "*) _c="${_c#* -- }" ;; *) die "run-replicas --inner: the line of '$only' has no zfs-job wrapper -- nothing was run" ;; esac
-            local _irc=0; bash -c "$_c" || _irc=$?
+            local _irc=0
+            if replica_is_new "$config" "$only"; then bash "$SCRIPT_DIR/zfs-replica.sh" run "$only" --config="$config" || _irc=$?
+            else bash -c "$_c" || _irc=$?; fi
             # #D8: after a good run, the copies on the medium no source feeds any more -- in this
             # run's log. A removable medium is exported by now: its reading is the gate's record
             # from this detach. Said, never removed.
@@ -7824,6 +7881,14 @@ ORPHEOF
                 fi
             fi
             return "$_irc"
+        fi
+        # On the new module (A10) the full line is only what the guards read: the same job
+        # envelope, and in it the command the crontab has.
+        if [ -n "$_nm" ] && replica_is_new "$config" "$_nm"; then
+            local _env="${line#*\"*\"}"
+            case "$_env" in *" -- "*) ;; *) die "run-replicas: the line of '$_nm' has no zfs-job wrapper -- it was not run" ;; esac
+            _env="${_env%% -- *}"
+            line="${line%"${line#*\"*\"}"}$_env -- $(printf '%q' "$SCRIPT_DIR/zfs-backup.sh") run-replicas --name=$_nm --inner --config=$(printf '%q' "$config")"
         fi
         # Strip the five schedule fields; what is left is what cron runs. An
         # on-insert replica carries the marker '#on-insert' in their place
@@ -9618,7 +9683,7 @@ replica_carry_installed() {
 # replica (gen-cron.sh:1653 and :1764 refuse both), then a lone TAB when the section
 # exists. Nothing at all = no such section.
 replica_section_read() {   # <file> <name> -> stdout
-    awk -v want="replica:$2" -v allow=" source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum first_copy rotate_every rotate_beep " '
+    awk -v want="replica:$2" -v allow=" source dst schedule prefix passive notify media recursive flags history monitor_warn monitor_crit monitor media_guids on_insert keep raw vacuum first_copy rotate_every rotate_beep module " '
         function trim(x) { sub(/^[ \t\r\f\v]+/, "", x); sub(/[ \t\r\f\v]+$/, "", x); return x }
         { line = $0; sub(/#.*/, "", line); t = trim(line); if (t == "") next }
         t ~ /^\[.+\]$/ {
@@ -9885,6 +9950,264 @@ replica_withdraw_release() {   # <pool> <name>: ends the hold made above
     exec {RWH_FD}>&-
     [ "$rc" -eq 0 ] || echo "WARNING: the hold on '$2' could not be ended -- its scheduled copies are skipped until: zfs-backup.sh media-detach $2" >&2
     return "$rc"
+}
+
+# THE NEW REPLICA MODULE (design A10) beside the old one, one replica at a time. `module = new`
+# in a [replica:] section hands its runs to zfs-replica.sh; without the line nothing changes.
+replica_is_new() { replica_section_read "$1" "$2" 2>/dev/null | grep_q -xF "module"$'\t'"new"; }   # <config> <name>
+
+replica_names() { sed -nE 's/^[ \t]*\[[ \t]*replica[ \t]*:[ \t]*([^] \t]+)[ \t]*\].*/\1/p' "$1" 2>/dev/null | sort -u; }   # <config>
+replicas_new_in() {   # <config> -> the names of its replicas on the new module
+    local n
+    while IFS= read -r n; do [ -z "$n" ] || ! replica_is_new "$1" "$n" || printf '%s\n' "$n"; done <<< "$(replica_names "$1")"
+}
+# What one run of a replica is: the generator's record on the new module, else the section.
+replica_facts() {   # <config> <name>
+    if replica_is_new "$1" "$2"; then gencron_as_target -c "$1" --replica-record="$2" 2>/dev/null || echo "unknown in $1"
+    else replica_section_read "$1" "$2" 2>/dev/null; fi
+}
+replica_label_of() { local l; l=$(replica_section_read "$1" "$2" | awk -F'\t' '$1 == "notify" { print $2; exit }'); printf '%s' "${l:-$2}"; }   # <config> <name>
+
+# THE LOCKS OF THE REPLICAS (A10, B51), in the media state directory, held until this command ends:
+#   job.<label>.lock     every job of a replica, shared (zfs-job.sh); a change of it, exclusive
+#   NAME.module.lock     a run of the new module; a change of it
+#   config.lock          delsnaps.sh -B, shared: it reads from the configs which bookmarks to keep;
+#                        every install of a config, exclusive, until it is in place or rolled back
+# Taken in this order. Only config.lock is ever waited for.
+HELD_LOCKS="|"
+replica_lock_file() {   # <file name> <flock options...>: rc 1 = busy, 2 = cannot be opened
+    local f="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/$1" fd; shift
+    case "$HELD_LOCKS" in *"|$f|"*) return 0 ;; esac
+    { mkdir -p "${f%/*}" && { [ -e "$f" ] || ( umask 022; : >> "$f" ); }; } 2>/dev/null
+    { exec {fd}<"$f"; } 2>/dev/null || return 2
+    flock "$@" "$fd" || { exec {fd}<&-; return 1; }
+    HELD_LOCKS="$HELD_LOCKS$f|"
+    [ "${f##*/}" != config.lock ] || CONFIG_LOCK_FD="$fd"
+}
+replica_label_lock() {   # <config> <name> <-s|-x>
+    local l; l=$(replica_label_of "$1" "$2")
+    replica_lock_file "job.$(printf '%s' "$l" | cksum | cut -d' ' -f1).lock" "$3" -n || return $?
+    [ "$(replica_label_of "$1" "$2")" = "$l" ]      # another change came first: rc 1
+}
+# Was a replica of this host ever on the new module? The file is made by the first switch and stays.
+replica_module_used() { [ -e "${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/replica-module" ]; }
+
+# replica_edit_lock <config> <name> <dst> [<new config>]: no run of this replica, on either module
+# and under its label of before or after, while it is switched, edited or removed, and none of that
+# while it runs. Then a last look for a job that holds no lock, started by an older package.
+replica_edit_lock() {
+    local rc l c
+    local busy="is running now -- wait for it to end (on a removable disk it can be stopped: zfs-backup.sh stop-replica $2). Nothing was changed."
+    for c in "$1" ${4:+"$4"}; do
+        replica_label_lock "$c" "$2" -x; rc=$?
+        [ "$rc" -ne 1 ] || die "a copy or another change of '$2' $busy"
+        [ "$rc" -eq 0 ] || die "cannot open the lock files of '$2', so its copies cannot be held off during the change. Nothing was changed."
+    done
+    replica_lock_file "$2.module.lock" -x -n; rc=$?
+    [ "$rc" -ne 1 ] || die "a copy or another change of '$2' $busy"
+    [ "$rc" -eq 0 ] || die "cannot open the lock files of '$2', so its copies cannot be held off during the change. Nothing was changed."
+    bash "$SCRIPT_DIR/zfs-media-gate.sh" running "${3%%/*}" "$2" >/dev/null 2>&1; rc=$?
+    [ "$rc" -ne 0 ] || die "a copy of '$2' $busy"
+    [ "$rc" -eq 1 ] || die "it is not known whether a copy of '$2' is running (gate rc=$rc). Nothing was changed."
+    l=$(replica_label_of "$1" "$2" | sed 's/[][\.*^$()+?{}|/]/\\&/g')
+    pgrep -f -- "(snapget|delsnaps)\\.sh .*${3//./\\.}|zfs-job\\.sh .*replica copy \\($l\\)" >/dev/null 2>&1; rc=$?
+    [ "$rc" -ne 0 ] || die "a copy onto $3 $busy"
+    [ "$rc" -eq 1 ] || die "it is not known whether a copy onto $3 is running (pgrep rc=$rc). Nothing was changed."
+}
+
+replica_config_unlock() {   # the config is in place; a rollback after that takes the lock again
+    local f="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/config.lock"
+    case "$HELD_LOCKS" in *"|$f|"*) exec {CONFIG_LOCK_FD}<&-; HELD_LOCKS="${HELD_LOCKS/"|$f|"/|}" ;; esac
+}
+
+# replica_changes_lock <config> <new config>: for every install of a config, just before it. A
+# replica whose run would be another one is held (on a host that never used the new module: only one
+# that is on it before or after); then the config lock. It dies when one of them cannot be had;
+# on a host without such a replica only a prune that does not end stops an install.
+replica_changes_lock() {
+    local n a b dst rc new names
+    new=$(replicas_new_in "$2")
+    names=$(printf '%s\n%s\n' "$(replicas_new_in "$1")" "$new")
+    replica_module_used && names=$(printf '%s\n%s\n' "$(replica_names "$1")" "$(replica_names "$2")")
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        a=$(replica_facts "$1" "$n"); b=$(replica_facts "$2" "$n")
+        [ -z "$a" ] || [ "$a" != "$b" ] || continue
+        dst=$({ replica_section_read "$1" "$n"; replica_section_read "$2" "$n"; } 2>/dev/null | awk -F'\t' '$1 == "dst" { print $2; exit }')
+        replica_edit_lock "$1" "$n" "$dst" "$2"
+    done < <(sort -u <<< "$names")
+    replica_lock_file config.lock -x -w 60; rc=$?
+    [ "$rc" -ne 1 ] || die "a prune of bookmarks (delsnaps.sh -B) has been running for 60 s. Nothing was changed; repeat this when it has ended."
+    [ -n "$new" ] || return 0
+    [ "$rc" -eq 0 ] || die "cannot open the config lock in ${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}. Nothing was changed."
+    if ! replica_module_used; then
+        # The first replica of this host on the new module. A prune by an older package holds no
+        # lock, and a copy may still run under a label or target that no config names any more.
+        pgrep -f -- "delsnaps\\.sh .*-B|zfs-job\\.sh .*replica copy \\(" >/dev/null 2>&1; rc=$?
+        [ "$rc" -eq 1 ] || die "a prune of bookmarks (delsnaps.sh -B) or a copy of a replica is running, or it is not known whether one is. Nothing was changed; repeat this when it has ended."
+        ( umask 022; : >> "${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/replica-module" ) || die "cannot write in the media state directory. Nothing was changed."
+    fi
+    while IFS= read -r n; do
+        [ -z "$n" ] || [ "$(replica_facts "$1" "$n")" = "$(replica_facts "$2" "$n")" ] || replica_anchor_notes "$2" "$n"
+    done <<< "$new"
+}
+
+# replica_anchor_notes <config> <name>: the listed disks with no bookmark on a source of this replica.
+replica_anchor_notes() {
+    local dst src guids tag g have want
+    want=$(replica_section_read "$1" "$2" | awk -F'\t' '$1 == "dst" { print $2; exit }')
+    while IFS=$'\t' read -r dst src guids; do
+        [ "$dst" = "$want" ] && [ -n "$src" ] || continue
+        have=$(zfs list -H -o name -d 1 -t bookmark "$src" 2>/dev/null) || { echo "NOTE: the bookmarks of $src could not be read."; continue; }
+        tag=$(printf '%s\0' "$dst/$src" | md5sum | cut -c1-8)
+        for g in ${guids//,/ }; do
+            grep_q -E "#(med-$g|tgt)-$tag(-new)?\$" <<< "$have" \
+                || echo "NOTE: $src has no bookmark for disk $g. If the disk and the source have no common snapshot either, its next copy is a full one."
+        done
+    done < <(gencron_as_target -c "$1" --replica-anchors 2>/dev/null)
+}
+
+# run-replicas --line-ok LABEL COMMAND...: internal, asked by zfs-job.sh for a line that carries its whole
+# replica command. rc 0 = the config installed for this account renders this very command, under
+# this label, for a replica on the old module. rc 1 = it does not. rc 2 = not known.
+replica_line_ok() {   # <config> <label> <command...>
+    local config="$1" label="$2" block line cmd name; shift 2
+    [ -r "$config" ] || { echo "the config installed for this account cannot be read, so it is not known whether this line is still valid"; return 2; }
+    block=$(gencron_as_target -c "$config" --replica-full 2>/dev/null) && [[ "${block##*$'\n'}" == "# END zfs-backup-managed"* ]] \
+        || { echo "$config could not be rendered, so it is not known whether this line is still valid"; return 2; }
+    while IFS= read -r line; do
+        case "$line" in *"/zfs-job.sh \"$label\" "*) ;; *) continue ;; esac
+        cmd="${line#*\"*\"}"
+        case "$cmd" in *" -- "*) cmd="${cmd#* -- }" ;; *) continue ;; esac
+        cmd="${cmd//\\%/%}"      # cron takes the backslash away
+        if [ "$#" -eq 3 ] && [ "$1 $2" = "/bin/sh -c" ]; then [ "$cmd" = "/bin/sh -c '$3'" ] || continue
+        else   # the words as a shell takes them out of double quotes
+            cmd=$(sed 's,\\\\,\x01,g; s,\\",\x02,g; s,\\\([$`]\),\1,g; s,",,g; s,\x01,\\,g; s,\x02,",g' <<< "$cmd")
+            [ "$cmd" = "$*" ] || continue
+        fi
+        name=$(replica_line_name "$config" "$line")
+        [ -n "$name" ] || { echo "two replicas have the label of this line, so it is not known whose it is"; return 2; }
+        ! replica_is_new "$config" "$name" || { echo "replica '$name' is on the new module and this is a line of the old one"; return 1; }
+        return 0
+    done <<< "$block"
+    echo "this line is not in the installed config any more ($config)"
+    return 1
+}
+
+# What one run would do, asked of the run itself: the config is rendered with its programs
+# replaced by ones that only write down how they were called, and the replica is run. PATH is
+# empty for the old line, and a line naming any other program is refused, so nothing real can
+# start. -> RMT, one call per line; rc 1 = no answer.
+replica_module_trace() {   # <config> <name> <old|new>
+    local d p line rc=1; RMT=""
+    d=$(mktemp -d) || return 1
+    for p in snapget.sh delsnaps.sh zfs-media-gate.sh; do
+        printf '%s\n' '#!/bin/bash' '{ printf "%s" "${0##*/}"; printf "\t%s" "$@"; printf "\n"; } >> "${0%/*}/trace"' > "$d/$p" && chmod 755 "$d/$p" || { rm -rf "$d"; return 1; }
+    done
+    if [ "$3" = new ]; then
+        REPO_DIR="$d" MEDIA_STATE_DIR="$d/state" bash "$SCRIPT_DIR/zfs-replica.sh" run "$2" --config="$1" >/dev/null 2>&1; rc=$?
+    else
+        while IFS= read -r line; do
+            case "$line" in *'zfs-job.sh "'*"replica copy ("*) [ "$(replica_line_name "$1" "$line")" != "$2" ] || break ;; esac
+        done < <(REPO_DIR="$d" bash "$GENCRON" -c "$1" --replica-full 2>/dev/null)
+        line="${line#*\"}"; line="${line#*\"}"
+        case "$line" in *" -- "*) line="${line#* -- }" ;; *) line="" ;; esac
+        if [ -n "$line" ] && ! printf '%s' "$line" | grep -oE "[^][:space:]\"';()]*\.(sh|py)" | grep_q -vF "$d/"; then
+            PATH=/nonexistent /bin/bash -c "$line" >/dev/null 2>&1; rc=$?
+        fi
+    fi
+    RMT=$(cat "$d/trace" 2>/dev/null); rm -rf "$d"
+    [ "$rc" -eq 0 ] && [ -n "$RMT" ]
+}
+
+# replica-module NAME [new|old] [--install] [--yes] -- which module runs this replica.
+cmd_replica_module() {
+    local name="" to="" config="" do_install=0 assume_yes=0 a _ans
+    for a in "$@"; do
+        case "$a" in
+            --config=*) config="${a#*=}" ;;
+            --plan)     do_install=0 ;;
+            --install)  do_install=1 ;;
+            --yes|-y)   assume_yes=1 ;;
+            -*)         die "replica-module: unknown option '$a'" ;;
+            *)          if [ -z "$name" ]; then name="$a"; elif [ -z "$to" ]; then to="$a"; else die "replica-module: NAME, then new or old"; fi ;;
+        esac
+    done
+    [ -n "$name" ] || die "usage: zfs-backup.sh replica-module NAME [new|old] [--install]"
+    case "$to" in ''|new|old) ;; *) die "replica-module: '$to' -- say new or old" ;; esac
+    cron_context_resolve adopt "$config" "$(cron_target_user)" "" ""
+    config="$CRON_CTX_FILE"
+    [ -r "$config" ] || die "replica-module: no readable config at $config"
+    local sec now=old pin cand
+    sec=$(replica_section_read "$config" "$name")
+    [ -n "$sec" ] || die "replica-module: there is no [replica:$name] in $config. 'zfs-backup.sh list-replicas' shows what is there."
+    replica_section_refuse_bad "$sec" "$config"
+    replica_is_new "$config" "$name" && now=new
+    if [ -z "$to" ]; then echo "$name: $now"; return 0; fi
+    if [ "$now" = "$to" ]; then
+        echo "'$name' is already on the $to module -- nothing to change."; return 0
+    fi
+
+    if [ "$to" = new ]; then
+        # As they read it: the pattern is expanded, since in a `case` its `*` would match a '/' too.
+        local _f _in=0
+        for _f in ${SCHEDULE_CONF_GLOB:-/etc/zfs-snapshot-all/jobs.*.conf}; do [ ! -r "$_f" ] || [ ! "$_f" -ef "$config" ] || _in=1; done
+        [ "$_in" -eq 1 ] || die "replica-module: $config is not one of ${SCHEDULE_CONF_GLOB:-/etc/zfs-snapshot-all/jobs.*.conf}, where the bookmark prune and the jobs look for replicas on the new module. Nothing was changed."
+    fi
+    cand=$(mktemp) || die "mktemp failed"
+    chmod 0644 "$cand" 2>/dev/null || :
+    pin=$(cksum < "$config") || { rm -f "$cand"; die "could not fingerprint $config"; }
+    awk -v want="replica:$name" -v to="$to" '
+        function trim(x) { sub(/^[ \t\r\f\v]+/, "", x); sub(/[ \t\r\f\v]+$/, "", x); return x }
+        { line = $0; sub(/#.*/, "", line); t = trim(line) }
+        t ~ /^\[.+\]$/ {
+            h = trim(substr(t, 2, length(t) - 2))
+            if (index(h, ":")) h = trim(substr(h, 1, index(h, ":") - 1)) ":" trim(substr(h, index(h, ":") + 1))
+            on = (h == want); print; if (on && to == "new") print "\tmodule    = new"; next
+        }
+        on && index(t, "=") && trim(substr(t, 1, index(t, "=") - 1)) == "module" { next }
+        { print }
+    ' "$config" > "$cand" || { rm -f "$cand"; die "could not compose the candidate config"; }
+
+    if [ "$to" = new ]; then
+        local old
+        gencron_as_target -c "$cand" --replica-record="$name" >/dev/null \
+            || { rm -f "$cand"; die "replica-module: '$name' cannot run on the new module as it is -- see above. Nothing was changed."; }
+        # The full line is what the capacity and growth guards read. It must be what a run does.
+        replica_module_trace "$cand" "$name" old || { rm -f "$cand"; die "replica-module: could not find out what the old module does for '$name'. Nothing was changed."; }
+        old="$RMT"
+        replica_module_trace "$cand" "$name" new || { rm -f "$cand"; die "replica-module: could not find out what the new module does for '$name'. Nothing was changed."; }
+        if [ "$old" != "$RMT" ]; then
+            rm -f "$cand"
+            printf 'old module:\n%s\nnew module:\n%s\n' "$old" "$RMT" >&2
+            die "replica-module: the two modules would not do the same for '$name'. Nothing was changed."
+        fi
+        echo "Both modules do the same for '$name':"
+        printf '%s\n' "$RMT" | sed 's/\t/ /g; s/^/  /'
+        echo
+    fi
+
+    show_activation_proposal "$config" "$cand" || { rm -f "$cand"; die "gen-cron.sh could not render the proposed config -- nothing was touched"; }
+    if [ "$do_install" -ne 1 ]; then
+        echo
+        echo "This is a plan only -- nothing was installed."
+        echo "To install: repeat the same command with --install."
+        rm -f "$cand"
+        return 0
+    fi
+    if [ "$assume_yes" -ne 1 ]; then
+        _ans=""
+        read -rp "Install the above? [y/N] " _ans </dev/tty 2>/dev/null || _ans=""
+        case "$_ans" in t|T|tak|TAK|y|Y|yes|YES) ;; *) rm -f "$cand"; die "not confirmed -- nothing was installed" ;; esac
+    fi
+    a=$(printf '%s\n' "$sec" | awk -F'\t' '$1 == "dst" { print $2; exit }')
+    ( replica_edit_lock "$config" "$name" "$a" "$cand" ) || { rm -f "$cand"; exit 1; }
+    replica_edit_lock "$config" "$name" "$a" "$cand"
+    if ! ( ARI_PIN="$pin"
+        atomic_replace_and_install "$config" "$cand" ); then
+        die "replica-module: the install failed -- see above. The config and crontab were rolled back together."
+    fi
+    log "replica '$name' is on the $to module now. Its disks, bookmarks and records are the same; the next copy carries on from them."
 }
 
 cmd_add_replica() {   # <name> --source=DS [--source=DS2 ...] --dst=POOL/BASE [...]
@@ -10402,6 +10725,11 @@ Nothing was changed."; }
         case "$_ans" in t|T|tak|TAK|y|Y|yes|YES) ;; *) rm -f "$cand"; die "not confirmed -- nothing was installed" ;; esac
     fi
     local _wfail=0
+    # A10: on the new module a replica is not edited while it runs, nor run while it is edited.
+    if replica_is_new "$cand" "$name" || replica_module_used; then
+        ( replica_edit_lock "$config" "$name" "${_odst:-$dst}" "$cand" ) || { rm -f "$cand"; exit 1; }
+        replica_edit_lock "$config" "$name" "${_odst:-$dst}" "$cand"
+    fi
     if [ -n "$_wd" ]; then
         # The hold is ended on every way out: a signal ends the running step (it is not
         # ignored there), and this shell goes on to the release. The install runs in a
@@ -10459,6 +10787,7 @@ Nothing was changed."
             || die "add-replica: the install failed -- see above. The config and crontab were rolled back together."
     fi
     log "replica '$name' installed: $source -> $dst"
+    # Its next run writes the same; here so that a withdrawn disk is let go and a new one is kept now.
     # A disk that is on the list again is no longer withdrawn.
     for _g in ${_ng//,/ }; do
         [ -e "$_wsd/$name.withdrawn.$_g" ] || continue
@@ -11174,6 +11503,13 @@ cmd_replica_restart() {
         return 0
     fi
     local gate="$SCRIPT_DIR/zfs-media-gate.sh" rc=0 a_rc=0
+    # A10: no run beside it on the new module; on the old one no switch beside it.
+    if replica_is_new "$config" "$name"; then replica_edit_lock "$config" "$name" "$dst"
+    else
+        replica_label_lock "$config" "$name" -s; rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 2 ] && ! replica_module_used; } || die "replica-restart: '$name' is being switched or edited now, or its lock cannot be opened -- nothing was changed"
+        rc=0
+    fi
     if [ "$media" = removable ]; then
         bash "$gate" attach "$pool" "$name" --dataset "$dst" ${guids:+--guids "$guids"}; a_rc=$?
         [ "$a_rc" -eq 0 ] || die "replica-restart: the medium '$pool' of '$name' could not be attached (gate rc=$a_rc) -- nothing was changed"
@@ -11629,7 +11965,7 @@ cmd_remove_replica() {
     _rpool="${_rdst%%/*}"
     if [ -n "$_rpool" ] && [ -x "$_gate" ]; then
         _rrun=$("$_gate" running "$_rpool" "$name" 2>&1) || _rrun=""
-        [ -n "$_rrun" ] && echo "NOTE: ${_rrun#* - } Removing the replica does not stop it: it runs to its end and exports the disk."
+        if [ -n "$_rrun" ] && ! replica_is_new "$config" "$name"; then echo "NOTE: ${_rrun#* - } Removing the replica does not stop it: it runs to its end and exports the disk."; fi
     fi
 
     if [ "$empties_schedule" -eq 1 ]; then
@@ -11654,6 +11990,9 @@ cmd_remove_replica() {
         case "$_ans" in t|T|tak|TAK|y|Y|yes|YES) ;; *) rm -f "$cand"; die "not confirmed -- nothing was installed" ;; esac
     fi
     if [ "$empties_schedule" -eq 1 ]; then
+        # An edit like any other: no copy of it runs (atomic_replace_and_install asks the same).
+        ( replica_changes_lock "$config" "$cand" ) || { rm -f "$cand"; exit 1; }
+        replica_changes_lock "$config" "$cand"
         if ! cron_block_remove "$(cron_target_user)" zfs-backup-managed; then
             rm -f "$cand"
             die "remove-replica: could not remove the zfs-backup-managed cron block for $(cron_target_user): ${CRON_ERR:-unknown error} -- $config was NOT touched. Re-running remove-replica is safe once this is resolved."
@@ -17267,8 +17606,9 @@ cmd_set_bandwidth() {   # --peer=HOST --bandwidth=RATE [--config=PATH] [--local-
     if ! mv -f "$mtmp" "$mpath"; then
         rm -f "$mtmp"
         local restored="restored"
+        replica_lock_file config.lock -x -w 60
         cp -p "$rollback" "$cronfile" 2>/dev/null || restored="NOT restored"
-        gencron_as_target -c "$cronfile" --install >/dev/null 2>&1 || restored="config restored, CRONTAB NOT reinstalled"
+        gencron_as_target -c "$cronfile" --install $([ -z "$(replicas_new_in "$cronfile")" ] || echo --replicas-locked) >/dev/null 2>&1 || restored="config restored, CRONTAB NOT reinstalled"
         rm -f "$rollback"
         die "the pairing manifest $mpath could not be published, so the cap change was rolled back ($restored). Config, crontab and manifest are left on the OLD value '${old_rate:-<none>}'. Fix whatever prevents writing next to the manifest and re-run."
     fi
@@ -20521,7 +20861,7 @@ $(diff <(printf '%s\n' "$kc") <(printf '%s\n' "$kr") | sed -n 's/^< /    removed
         exec {lk}<&-; alarm "the rendered block is not runnable by $acct ($(tail -1 "$after")) -- nothing installed"; rm -f "$cur" "$rend" "$after"; return 1
     fi
     local why=""
-    if ! gencron_as_target -c "$src" --install >/dev/null 2>"$after"; then
+    if ! gencron_as_target -c "$src" --install $([ -z "$(replicas_new_in "$src")" ] || echo --replicas-locked) >/dev/null 2>"$after"; then
         why="gen-cron.sh --install failed: $(tail -1 "$after")"
     elif ! crontab_for_target > "$after" 2>/dev/null; then
         why="its crontab could not be read back"
@@ -21120,6 +21460,15 @@ cmd_edit_config() {
         fi
     done
     rm -f "$errf"
+
+    # A replica on the new module is changed only by commands that hold its lock (A10).
+    local r
+    while IFS= read -r r; do
+        replica_is_new "$cfg" "$r" || replica_is_new "$tmp" "$r" || continue
+        [ "$(replica_section_read "$cfg" "$r")" != "$(replica_section_read "$tmp" "$r")" ] || continue
+        echo "edit-config: replica '$r' is on the new module, or would be. That is changed with replica-module, add-replica --replace or remove-replica -- nothing installed. Your version: $tmp"
+        return 1
+    done < <(sed -nE 's/^[ \t]*\[[ \t]*replica[ \t]*:[ \t]*([^] \t]+)[ \t]*\].*/\1/p' "$cfg" "$tmp" | sort -u)
 
     # What the edit does to the relationships: [dataset:] sections added or removed.
     local -A osrc ocli nsrc ncli pfx
@@ -26369,6 +26718,7 @@ then run this again."
     # there. If it still fails, everything goes back and nothing is paused.
     if ! mv -f "$to_tmp" "$to_rec" || ! mv -f "$from_tmp" "$from_rec"; then
         warn "move-to-client: the config and crontab installed, but the ownership records could not be put in place. Rolling BOTH back so nothing is left claiming what it does not own."
+        replica_lock_file config.lock -x -w 60
         cp -p "$cfg_bak" "$cronfile"      || warn "CRITICAL: could not restore $cronfile from $cfg_bak -- fix manually"
         cp -p "$rec_to_bak" "$to_rec"     || warn "CRITICAL: could not restore $to_rec -- fix manually"
         cp -p "$rec_from_bak" "$from_rec" || warn "CRITICAL: could not restore $from_rec -- fix manually"
@@ -27907,6 +28257,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         remove-replica)   shift; cmd_remove_replica "$@" ;;
         show-tiers)       shift; cmd_show_tiers "$@" ;;
         set-tiers)        shift; cmd_set_tiers "$@" ;;
+        replica-module)   shift; cmd_replica_module "$@" ;;
         replica-restart)  shift; cmd_replica_restart "$@" ;;
         replica-orphans)  shift; cmd_replica_orphans "$@" ;;
         scrub-media)      shift; cmd_scrub_media "$@" ;;

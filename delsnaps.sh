@@ -115,6 +115,8 @@ set -o pipefail
 # touched every time its job runs. Pick a threshold comfortably longer than
 # the longest real backup cycle you run, or this can prune a bookmark that
 # is just waiting out a long gap (an offline host, a paused job).
+# The bookmark a replica on the new module needs is kept whatever its age (anchors_load). Bookmarks
+# are pruned on their own host only: -B refuses a remote entry.
 # Only age-based flags apply (count-based makes no sense here: exactly one
 # bookmark exists per target+identifier pair at any time by design, there is
 # nothing to keep "the N most recent" of). Same PATTERN argument as snapshot mode, matched
@@ -176,7 +178,7 @@ set -o pipefail
 #   ./delsnaps.sh -n -G -R "hdd/backups" "" -H24 -D7 -W4 -M12 -Y3
 # (drop -n to actually delete once the dry-run output looks right)
 
-VERSION='v1.32'
+VERSION='v1.33'
 EXIT_CODE=0
 DRY_RUN=false
 CLEARCUT=false
@@ -1060,6 +1062,72 @@ delete_snapshots() {
     emit_stats "$ds_label" "$pat" "$status" "$(( $(date +%s) - ds_start ))" "$deleted_count" "$kept_count"
 }
 
+# replicas_on_new_module: does any config of this host hand a replica to the new module (A10)?
+# rc 0 = none, 1 = at least one, 2 = not known. Only a config that was read says "none"; a missing
+# directory says it only on a host that never used that module (the file replica-module). The same
+# text is in zfs-job.sh and delsnaps.sh, each of which runs without the other (test/replica).
+replicas_on_new_module() {
+    local g="${SCHEDULE_CONF_GLOB:-/etc/zfs-snapshot-all/jobs.*.conf}" f rc
+    if [ ! -e "${g%/*}" ]; then
+        [ ! -L "${g%/*}" ] && [ ! -e "${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}/replica-module" ] && return 0
+        return 2
+    fi
+    [ -r "${g%/*}" ] && [ -x "${g%/*}" ] || return 2
+    for f in $g; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        grep -E '^[[:space:]]*module[[:space:]]*=[[:space:]]*new' "$f" >/dev/null 2>&1; rc=$?
+        [ "$rc" -ne 0 ] || return 1
+        [ "$rc" -eq 1 ] || return 2
+    done
+    return 0
+}
+
+# -B and the replicas on the new module (design A10, B51). The disk of such a replica may be away
+# for a year and comes back by its bookmark, so age proves nothing about it. What they are is read
+# from the configs of this host, by the generator, under a lock that every change of a config
+# (zfs-backup.sh) holds exclusive until it is installed or rolled back; this run holds it shared
+# to its end. Not known = nothing is destroyed.
+ANCHORS=()   # target TAB source TAB disks
+anchors_load() {
+    local d="${MEDIA_STATE_DIR:-/var/lib/zfs-snapshot-all/media}" l fd held=0 f out rc gc
+    l="$d/config.lock"
+    { [ -e "$l" ] || { mkdir -p "$d" && ( umask 022; : >> "$l" ); }; } 2>/dev/null
+    if { exec {fd}<"$l"; } 2>/dev/null; then
+        flock -s -w 60 "$fd" || { echo "Error: a config of this host is being changed -- no bookmark was pruned; the next run will" >&2; return 1; }
+        held=1
+    fi
+    replicas_on_new_module; rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    [ "$rc" -eq 1 ] || { echo "Error: the configs of this host cannot be read, so it is not known which bookmarks its replicas need -- no bookmark was pruned" >&2; return 1; }
+    [ "$held" = 1 ] || { echo "Error: cannot open $l -- no bookmark was pruned" >&2; return 1; }
+    gc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gen-cron.sh"
+    for f in ${SCHEDULE_CONF_GLOB:-/etc/zfs-snapshot-all/jobs.*.conf}; do
+        out=$(bash "$gc" -c "$f" --replica-anchors 2>/dev/null) && [ "${out##*$'\n'}" = end ] \
+            || { echo "Error: $f does not say which bookmarks its replicas need (check it: gen-cron.sh -c $f) -- no bookmark was pruned" >&2; return 1; }
+        while IFS= read -r out; do [ "$out" = end ] || ANCHORS+=("$out"); done <<< "$out"
+    done
+}
+
+# anchor_protected <dataset> <bookmark name>: is it the base such a replica continues from? The
+# name says the target (tag: bookmark_target_tag in lib-zfs-snap.sh) and the disk.
+anchor_protected() {
+    local ds="$1" mark="${2%-new}" a k tag pg dst src guids   # -new: a re-anchoring cut short
+    for a in "${ANCHORS[@]+"${ANCHORS[@]}"}"; do
+        IFS=$'\t' read -r dst src guids <<< "$a"
+        case "$ds/" in "$src/"*) ;; *) continue ;; esac
+        # The second name: replica-restart copies beside the old copy, then renames.
+        for k in "$dst/$ds" "$dst/restart-tmp/$ds"; do
+            tag=$(printf '%s\0' "$k" | md5sum | cut -c1-8)
+            [ "$mark" != "tgt-$tag" ] || return 0
+            case "$mark" in med-*-"$tag") ;; *) continue ;; esac
+            pg="${mark#med-}"; pg="${pg%-*}"
+            [ -n "$guids" ] || return 0
+            case ",$guids," in *",$pg,"*) return 0 ;; esac
+        done
+    done
+    return 1
+}
+
 # Prune bookmarks by age -- the -B counterpart to delete_snapshots' age
 # branch. Bookmarks are never clones and have no dependents (no -F concept),
 # aren't subject to the Proxmox-reserved-prefix guard (that's a snapshot-name
@@ -1125,7 +1193,10 @@ delete_bookmarks() {
                 continue ;;
         esac
 
-        if [ "${creation_date_sec}" -lt "${threshold}" ]; then
+        if [ "${creation_date_sec}" -lt "${threshold}" ] && anchor_protected "${mark%%#*}" "${mark#*#}"; then
+            echo "Keeping bookmark: ${mark} (a replica needs it to go on without a full copy)" >&2
+            kept_count=$((kept_count + 1))
+        elif [ "${creation_date_sec}" -lt "${threshold}" ]; then
             if [ "$DRY_RUN" = true ]; then
                 echo "[DRY-RUN] Would delete bookmark: ${mark}" >&2
                 deleted_count=$((deleted_count + 1))
@@ -1498,6 +1569,17 @@ else
     retain_mode="age"
     retain_param=$(calculate_threshold_date)
     dbg "mode=age threshold_date=$retain_param ($(date -d "@$retain_param"))"
+fi
+
+if [ "$BOOKMARK_MODE" = true ]; then
+    # Bookmarks are pruned on their own host only: another host cannot know which ones the
+    # replicas there need (Owner, 2026-12-30).
+    IFS=',' read -r -a datasets <<< "$datasets_list"
+    for dataset in "${datasets[@]}"; do
+        parse_remote "$dataset"
+        [ -z "$R_HOST" ] || { echo "Error: -B does not prune bookmarks on another host ($dataset) -- run it on that host. Nothing was pruned." >&2; exit 1; }
+    done
+    anchors_load || exit 1
 fi
 
 # Process datasets
